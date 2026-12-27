@@ -1,147 +1,294 @@
-# Dhaka Winter Concert
+# STAGE. — Dhaka Winter Concert
 
-An Express + PostgreSQL ticketing system with a Next.js seat map, a fake payment gateway with signed webhooks, customer accounts, an organizer dashboard, and a Redis-backed waitlist worker.
+**Life is better live.**
 
-## Stack
-- API: Node.js, Express, TypeScript, `pg`
-- Database: PostgreSQL 16
-- Live updates: WebSocket
-- Background jobs: BullMQ on Redis
-- UI: Next.js with a cinematic booking intro, interactive Three.js venue map, and 3D ticket model
+STAGE is a full-stack concert booking platform built around a simple idea: finding a seat should feel like part of the event itself, but buying that seat should be reliable. A cinematic, scroll-driven opening leads into an interactive 3D venue, while the backend handles concurrent reservations, exact pricing, simulated payments and live availability.
 
-## Start
+The project was built for the Dhaka Winter Concert full-stack assessment. The seeded event takes place on **15 January 2027 at 7:00 PM (Asia/Dhaka)**, with 158 seats across three sections.
 
-Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`). The local Compose setup enables the fake gateway and uses the Appendix C test secret by default. You can set `FAKE_PAYMENT_WEBHOOK_SECRET` to a private local value; never commit `.env` or use the default test secret outside local development. The fake gateway never collects card details or moves real money.
+![STAGE opening sequence — Dhaka Winter Concert ticket](docs/intro-ticket.webp)
 
-```sh
+## A look inside
+
+### From the invitation to the venue
+
+The opening ticket rotates into the VIP, Gold and Silver experiences. Visitors can skip the intro at any time and go directly to booking.
+
+![Ticket transformation — VIP, Gold and Silver](docs/intro-ticket-tiers.webp)
+
+### Find your place
+
+The venue supports 3D seat selection, orbiting, zooming and a 2D map for a more direct booking experience. The order panel shows selected seats, active holds, a countdown and coupon controls.
+
+![Interactive 3D venue and active hold](docs/venue-3d.webp)
+
+### Behind the stage
+
+The organizer has a separate workspace for daily sales, bookings, seat occupancy, payment issues and simulated refunds.
+
+![Organizer dashboard — Behind the Stage](docs/organizer-dashboard.webp)
+
+## Run it locally
+
+**Prerequisites:** Git, Docker and Docker Compose (Docker Desktop is fine on Windows).
+
+```bash
+git clone https://github.com/shyam242/devvstream.git
+cd devvstream
 docker compose up --build
 ```
 
-Open `http://localhost:3000`. The API is at `http://localhost:4000`.
+For local configuration, optionally copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in Bash). Compose supplies development defaults, waits for PostgreSQL and Redis, runs the migrations, and starts the API, worker and Next.js application. The API seeds the event and demo accounts on startup.
 
-The Compose stack waits for PostgreSQL health, runs the migration CLI, and starts the API and Redis worker. The web UI supports customer signup/sign-in, a scroll-driven cinematic intro, event-data-driven section pricing, seat holds, fake checkout, an interactive 3D venue map with a keyboard-accessible 2D fallback, 3D tickets for paid bookings, partial or full booking cancellation with recorded simulated refunds, the FIFO waitlist, in-app notifications, and an organizer dashboard. BDT is displayed as the currency; calculations and storage use integer poisha (100 poisha = 1 BDT). Large poisha amounts use K shorthand, show any leftover poisha separately, and retain the exact BDT equivalent beneath; accessible labels include the full integer-poisha value. The organizer dashboard includes sales/occupancy analytics, bookings and payment issues, a 2D/3D seat view, manual seat status controls, and simulated refund completion for bookings awaiting a refund. Active customer holds and paid bookings cannot be overridden. The venue map uses live seat availability; drag to orbit, Shift-drag to pan, and use the wheel to zoom. Fake checkout offers four outcomes: succeed, fail, deliver the same success event three times in parallel, or deliver success after nine minutes.
+| Service | Address |
+| --- | --- |
+| Web application | http://localhost:3000 |
+| REST API | http://localhost:4000 |
+| API health check | http://localhost:4000/health |
+| WebSocket | ws://localhost:4000/ws |
 
-Local seeded sign-in accounts (development only):
+### Demo accounts
 
 | Role | Email | Password |
-|---|---|---|
+| --- | --- | --- |
 | Customer | `seed-customer@seed.invalid` | `ConcertDemo!2026` |
 | Organizer | `seed-organizer@seed.invalid` | `OrganizerDemo!2026` |
 
-These are public demo credentials, not production credentials. The organizer account is assigned to the seeded Winter Concert event.
+These are public, seeded development credentials. The organizer is assigned to the Winter Concert event. Customers can also register their own account. To grant an existing account organizer access locally:
 
-The payment worker signs the exact raw webhook body with HMAC-SHA256 over `{timestamp}.{body}` and posts it to `POST /webhooks/payment`. The receiver checks the `X-Timestamp` against the server clock (five-minute tolerance), verifies `X-Signature` in constant time, records every delivery, and processes each event ID once. Failed deliveries retry up to five times with exponential delays and a fresh signature/timestamp. Successful bookings enter a PostgreSQL ticket outbox so a worker crash cannot lose ticket creation.
-
-### Pricing, refunds, and booking states
-
-All stored and calculated money is integer poisha. `price_booking(seats, promotions, coupon, at)` is pure and receives section early-bird rates and event promotions loaded from PostgreSQL; it has no database or clock dependency. Promotion codes, rates, caps, minimums and time windows live in the `event_promotions` table, while each section's early-bird eligibility/rate is in `sections.early_bird_rate_bps`. `at` is the hold creation time from the injectable server clock. The engine applies per-seat early bird, the larger eligible group/coupon discount (P2 wins ties), bounded service fee, VAT, and whole-BDT payable rounding in that order. Percentage calculations round half-up to a poisha. The booking discount is allocated to seats by largest remainder, so the seat net prices exactly equal the discounted subtotal. The customer can apply a coupon to an active hold using the server-priced `POST /holds/:holdId/price` preview before checkout. Cancellation refunds use each cancelled seat's net price: 90% at least 72 hours before the event, 50% at least 24 hours before it, and 0% closer to the start; the service fee and VAT are not refunded.
-
-The database rejects illegal booking status changes and records status history. Allowed transitions are `PENDING -> PAID | FAILED | EXPIRED | REFUND_DUE`, `FAILED -> PAID | EXPIRED | REFUND_DUE`, `EXPIRED -> PAID | FAILED | REFUND_DUE`, `PAID -> CANCELLED`, and `REFUND_DUE -> REFUND_MARKED`. `CANCELLED` and `REFUND_MARKED` are terminal. A correctly signed late success can still fulfill an expired booking if every seat remains free (or held by that booking); otherwise the booking becomes `REFUND_DUE` and the customer is told to contact the organizer. The organizer can then record completion of a full simulated refund.
-
-Payment state and the ticket-outbox row are committed together. If the API commits and crashes before replying to the gateway, the gateway retries; the duplicate event is acknowledged without repeating the payment transition. The durable ticket outbox remains available to the worker, which inserts tickets idempotently and marks the outbox complete. Thus neither the lost response nor a crash before an external job is queued can lose ticket creation.
-
-Seat changes are broadcast from PostgreSQL after commit, including worker and organizer changes. WebSocket reconnect triggers a full REST resync; while disconnected, the UI refreshes availability periodically. Organizer seat edits are audited, and active holds/booking seats are protected.
-
-### Docker Desktop troubleshooting
-
-If Compose reports `unexpected EOF` and `docker version` cannot reach the server, start or restart Docker Desktop and wait until `docker info` responds before retrying `docker compose up --build -d`. Redis messages such as `Background saving terminated with success` indicate a successful save and are not, by themselves, errors.
-
-Customer accounts are self-registered. To grant organizer access, register a customer account and run:
-
-```sh
+```bash
 docker compose exec api npm run promote-organizer -- organizer@example.com
 ```
 
-For local API development, start PostgreSQL and Redis, then run `npm run build --prefix api`, `npm run migrate --prefix api`, and `npm run dev --prefix api`. Configure the local `DATABASE_URL`, `REDIS_URL`, `FAKE_PAYMENT_ENABLED=true`, and `FAKE_PAYMENT_WEBHOOK_SECRET` in the shell.
+To stop the application without removing the PostgreSQL volume, use `docker compose down`. If Docker Desktop is not running or Compose reports an unexpected EOF, check `docker info` before rebuilding.
 
-The hold endpoint applies a per-account limit of 10 new idempotency keys per one-minute server-time window; retries with an existing key return the original hold and do not consume another slot.
+## What the application does
+
+| Customer | Organizer |
+| --- | --- |
+| Explore the event and its sections | View event-specific sales and occupancy |
+| Choose seats in a 3D or 2D map | Search and filter booking records |
+| Hold seats for eight minutes and preview coupons | Inspect payment failures and refund-due bookings |
+| Use the simulated payment gateway | Review and audit permitted seat status changes |
+| View 3D tickets and cancel individual seats or the entire booking | Record completion of simulated refunds |
+| Join a section waitlist and receive in-app notifications | Monitor live seat availability |
+
+### Booking rules
+
+- A hold is atomic: either all selected seats are reserved or none are.
+- The seeded event allows up to six seats per booking, with the limit loaded from the event configuration.
+- A selection must not create a new isolated free seat. An already isolated seat may still be booked.
+- An expired hold can be reclaimed during a new hold request without waiting for the worker.
+- An `Idempotency-Key` protects retries from creating duplicate holds. New keys are rate-limited to 10 per account per minute.
+
+## Technology stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | Next.js, React, TypeScript |
+| Animation and 3D | GSAP, Lenis, Three.js |
+| API | Node.js, Express, TypeScript, node-postgres |
+| Database | PostgreSQL 16 |
+| Real-time updates | WebSocket, PostgreSQL LISTEN/NOTIFY |
+| Background processing | Redis 7, BullMQ |
+| Testing | Node.js test runner, tsx, real PostgreSQL integration tests |
+| Local deployment | Docker Compose |
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U["Customer / Organizer"] --> WEB["Next.js web application"]
+    WEB <-->|"REST + authenticated WebSocket"| API["Express API"]
+    API <-->|"Transactions, sessions, queries"| DB[("PostgreSQL")]
+    DB -->|"LISTEN / NOTIFY after commit"| API
+    REDIS[("Redis / BullMQ")] <-->|"Recurring jobs"| WORKER["Background worker"]
+    WORKER <-->|"Payment and ticket outboxes; waitlist"| DB
+    WORKER -->|"Signed simulated payment webhook"| API
+```
+
+Docker Compose also includes a one-off migration service that runs before the API and worker start. The worker periodically processes payment deliveries, creates tickets and sweeps the waitlist. PostgreSQL holds the durable booking and payment state rather than relying on the queue alone.
+
+### Handling concurrent reservations
+
+An application-level availability check is not enough: two customers could read the same free seat before either has committed. The hold route takes a PostgreSQL transaction advisory lock keyed by event ID, releases expired holds, checks the complete selection and evaluates the lonely-seat rule before committing. A unique active hold-seat key provides another safeguard.
+
+Locking the event rather than only the selected seats also prevents conflicting changes to neighbouring seats, an important edge case for the lonely-seat rule. The trade-off is additional contention during a popular event's sale; finer-grained row locking would increase concurrency but requires careful coordination across rows.
+
+### Real-time seat map
+
+Seat-status changes are published by a PostgreSQL trigger and broadcast over WebSocket after commit. When the browser reconnects, it fetches a fresh REST snapshot instead of assuming every message was received. The UI preserves unaffected selections and uses a periodic availability refresh while disconnected. The 2D map provides a keyboard-friendly alternative to WebGL.
+
+### Payment lifecycle
+
+Checkout uses a **simulated payment gateway only**. There is no real card collection or movement of money. The four options are successful payment, failed payment, duplicate success delivery (three parallel webhooks), and success after nine minutes.
+
+The worker signs the exact raw request body with HMAC-SHA256 using `${timestamp}.${rawBody}`. The receiver checks the five-minute timestamp window, verifies the signature in constant time, records webhook receipts, compares the payment amount to the booking payable, and deduplicates processed event IDs.
+
+The booking becomes paid only after a verified success webhook. Payment confirmation and the durable ticket outbox are committed together; the worker creates tickets idempotently using a unique booking/seat key. Late success can fulfill an expired booking if the seats are still available; otherwise the payment is marked `REFUND_DUE` for the organizer to resolve. A later failure cannot downgrade an already paid booking.
+
+### Authentication and access control
+
+The app uses opaque sessions instead of JWTs. The browser receives an HttpOnly, SameSite=Lax cookie (Secure in production); PostgreSQL stores the SHA-256 hash of the session token. Passwords use salted scrypt hashing, and authenticated mutations require a CSRF token. REST booking lookups are scoped to the customer, and organizer routes check event ownership. WebSocket connections validate the session before joining the live feed.
+
+## Pricing and refunds
+
+All monetary calculations use integer **poisha** (100 poisha = 1 BDT). The pure function `price_booking(seats, promotions, coupon, at)` in [api/src/pricing.ts](api/src/pricing.ts) has no database or clock dependency; promotions and section prices are supplied from PostgreSQL. The price is evaluated at hold creation time.
+
+| Section | Rows | Capacity | Base price (BDT) |
+| --- | --- | ---: | ---: |
+| VIP | A–B | 20 | 3,500 |
+| GOLD | C–F | 48 | 2,250 |
+| SILVER | G, H, J–M | 90 | 1,275 |
+
+These are the seeded venue values, not a fixed UI seating grid.
+
+The engine applies early-bird discounts first, then the larger eligible group or coupon discount (group wins ties), then the service fee and VAT. Each percentage calculation rounds half-up to a poisha, and the final payable is rounded to a whole BDT. The booking discount is distributed across seats using the largest-remainder method to preserve the exact discounted subtotal.
+
+Refunds are calculated from each cancelled seat's net price:
+
+| Time before the event | Refund |
+| --- | ---: |
+| At least 72 hours | 90% |
+| At least 24 hours, under 72 hours | 50% |
+| Under 24 hours | 0% |
+
+Service fees and VAT are not refunded. Cancelled seats return to sale. All refund records represent simulated payments.
+
+## Database schema and protections
+
+The numbered SQL migrations in [api/migrations](api/migrations) define the schema and indexes.
+
+| Tables / relationship | Protection or purpose |
+| --- | --- |
+| `users`, `auth_sessions` | Unique email; hashed session token primary key; session expiry index |
+| `events` → `sections` → `seats` | Foreign keys, unique event/row/seat number, availability index |
+| `event_promotions` | Event/code primary key; bounded rates, minimums and optional caps |
+| `holds` → `hold_seats` | Unique event/user/idempotency key; unique active hold seat; event advisory lock |
+| `hold_rate_limits` | Per-user request window and count |
+| `bookings` → `booking_seats` | Unique payment reference, composite booking/seat key, net prices and cancellation timestamps |
+| `booking_status_history` | Status check and transition trigger record changes and reject illegal edges |
+| `payment_webhook_receipts`, `processed_payment_events` | Delivery history and unique processed event ID |
+| `payment_delivery_outbox`, `ticket_outbox`, `tickets` | Durable delivery state, unique ticket-outbox booking key and booking/seat ticket key |
+| `fake_refunds`, `organizer_seat_changes` | Refund ledger and seat-change audit trail |
+| `waitlist_entries`, `notifications` | FIFO queue index, unique active user/event/section entry and in-app alerts |
+
+Monetary columns use BIGINT. Report indexes cover paid dates, event/status and creation-time cursors, section/seat status, refund lookup and trigram email search. Booking pagination uses the indexed `(created_at, id)` cursor instead of deep OFFSET scans.
+
+Booking states: `PENDING`, `PAID`, `FAILED`, `EXPIRED`, `REFUND_DUE`, `REFUND_MARKED`, and `CANCELLED`. Allowed transitions are documented in [DECISIONS.md](DECISIONS.md) and enforced by a database trigger.
 
 ## Tests
-```sh
-npm test
-npm run answers
-npm run build --prefix api
-npm run build --prefix web
-```
-The pricing, password-hash, and webhook-signature tests run without infrastructure. The PostgreSQL integration tests exercise the real HTTP hold and webhook routes with parallel connections for TC-05, TC-06, TC-07 and TC-16. Run all tests, including those database tests, against the Compose database with:
 
-```sh
+Once Compose is running, execute the test suite with one command:
+
+```bash
 docker compose exec -T api npm test
 ```
 
-The test suite skips only its PostgreSQL integration test when neither `TEST_DATABASE_URL` nor `DATABASE_URL` is configured. Test execution results and explicit coverage gaps are recorded in [result.md](./result.md).
+This includes real HTTP requests and parallel PostgreSQL connections for TC-05, TC-06, TC-07 and TC-16, as well as pricing, authentication and signature tests. The standalone root `npm test` command skips the PostgreSQL integration group if neither `TEST_DATABASE_URL` nor `DATABASE_URL` is configured.
 
-## 200,000-row benchmark
+The repository's last recorded run on 27 December 2026 was **16 passed, 0 failed, 0 skipped**. That is the result of the current automated suite, not a claim that all 22 acceptance scenarios have been automated. See [result.md](result.md) for the exact coverage and gaps.
 
-After starting the local Compose stack, seed a separate, additive large-test event and run the actual HTTP report endpoints with:
+For a local Node.js development environment, install the package dependencies in the root, `api` and `web` directories with `npm ci` before running the scripts. Calculate the answers and build both applications with:
 
-```sh
-docker compose exec api npm run seed-large
-docker compose exec api npm run benchmark
+```bash
+npm run answers
+npm run build
 ```
 
-The seed command creates 200,000 paid bookings, associated seats and tickets for `bulk-event` (it does not delete existing data). The benchmark makes seven HTTP requests to each daily, section and keyset-paginated booking report endpoint, reports every sample and the median, checks each median against the 300 ms target, and prints before/after `EXPLAIN ANALYZE` plans for daily aggregation and deep cursor pagination. Run only on a development database; the fixture remains until manually removed.
+## Performance: 200,000 bookings
 
-## API
-- `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/me`
-- `GET /events/:eventId/summary` (public event title, date, sections, prices, and per-booking seat limit)
-- `GET /events/:eventId/seats`
-- `POST /holds` (requires `Idempotency-Key`), `GET /holds`, `POST /holds/:holdId/price` (coupon preview)
-- `POST /bookings`, `GET /bookings/:id/payment`
-- `GET /bookings`
-- `POST /fake-gateway/bookings/:id/action`
-- `POST /webhooks/payment`
-- `POST /bookings/:id/cancel`
-- `GET /waitlist`, `POST /waitlist`, `POST /waitlist/:id/claim`, `DELETE /waitlist/:id`
-- `GET /notifications`, `PATCH /notifications/:id/read`
-- `GET /organizer/events/:eventId/reports/daily`
-- `GET /organizer/events/:eventId/reports/sections`
-- `GET /organizer/events/:eventId/bookings`
-- `PATCH /organizer/events/:eventId/seats/:seatId/status` (`AVAILABLE` or `SOLD`)
-- `PATCH /organizer/events/:eventId/bookings/:bookingId/refund/complete`
-- `WS /ws` (authenticated live seat and booking updates)
+The benchmark adds a separate `bulk-event` fixture. Use a development database, since the fixture persists after the test.
 
-## Architecture
+```bash
+docker compose exec -T api npm run seed-large
+docker compose exec -T api npm run benchmark
+```
+
+The organizer reports aggregate sales by Asia/Dhaka business day, include zero-sales days, calculate occupancy and refunds, and provide cursor-paginated bookings with email and date/status filters.
+
+| HTTP report | Median | Slowest sample |
+| --- | ---: | ---: |
+| Daily revenue (366 days) | 60.65 ms | 92.61 ms |
+| Section occupancy | 68.70 ms | 79.98 ms |
+| Bookings (100 rows) | 5.31 ms | 9.63 ms |
+
+All recorded samples were below the 300 ms target on the local test host. Deep cursor pagination improved from 34.183 ms with a sequential scan and sort to 0.271 ms using an index-only scan. These numbers are from the repository's existing measured run, not a production performance guarantee. The full-year daily aggregation still used a sequential scan. See [PERFORMANCE.md](PERFORMANCE.md) for the query-plan observations and [result.md](result.md) for all measurements.
+
+## API reference
+
+| Area | Endpoints |
+| --- | --- |
+| Accounts | `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` |
+| Event | `GET /events/:eventId/summary`, `GET /events/:eventId/seats` |
+| Holds | `POST /holds`, `GET /holds`, `POST /holds/:holdId/price` |
+| Bookings | `POST /bookings`, `GET /bookings`, `GET /bookings/:id`, `GET /bookings/:id/payment`, `POST /bookings/:id/cancel` |
+| Payments | `POST /fake-gateway/bookings/:id/action`, `POST /webhooks/payment` |
+| Waitlist | `GET /waitlist`, `POST /waitlist`, `POST /waitlist/:id/claim`, `DELETE /waitlist/:id` |
+| Notifications | `GET /notifications`, `PATCH /notifications/:id/read` |
+| Organizer reports | `GET /organizer/events/:eventId/reports/daily`, `GET /organizer/events/:eventId/reports/sections`, `GET /organizer/events/:eventId/bookings` |
+| Organizer actions | `PATCH /organizer/events/:eventId/seats/:seatId/status`, `PATCH /organizer/events/:eventId/bookings/:bookingId/refund/complete` |
+| Real-time | `WS /ws` |
+
+## Configuration and deployment
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string |
+| `REDIS_URL` | Redis connection string for the worker |
+| `WEB_ORIGIN` | Allowed frontend origin for CORS |
+| `PORT` | API listening port |
+| `NEXT_PUBLIC_API_URL` | Frontend API base URL, set before building the frontend |
+| `FAKE_PAYMENT_ENABLED` | Enables the simulated payment flow |
+| `FAKE_PAYMENT_WEBHOOK_SECRET` | Shared backend/worker signing secret |
+| `FAKE_PAYMENT_LATE_DELAY_MS` | Delay for the late-payment scenario (default 540000) |
+| `PAYMENT_WEBHOOK_URL` | Worker destination for signed webhooks |
+
+The local stack uses the Appendix C test secret by default. Use a separate randomly generated secret for any hosted demo and never commit your `.env`. The demo should use an isolated database and always-on worker if delayed payments are being evaluated. A split deployment needs a compatible cookie/origin setup and a live WebSocket-capable API.
+
+## Repository layout
+
 ```text
-                         ┌───────────────┐
-                         │ Next.js UI    │
-                         │ 2D / 3D seats │
-                         └───────┬───────┘
-                           REST │ WebSocket
-                         ┌───────▼───────┐
-                         │ Express API   │
-                         └───┬───────┬───┘
-                             │       │ jobs
-                 ┌───────────▼──┐  ┌─▼────────────┐
-                 │ PostgreSQL   │  │ Redis/BullMQ │
-                 │ holds, money│  │ waitlist and │
-                 │ outboxes     │  │ payment jobs │
-                 └──────────────┘  └──────────────┘
+.
+├── api/
+│   ├── migrations/          # PostgreSQL schema, constraints and indexes
+│   ├── src/                 # API, pricing, auth, payment jobs, waitlist
+│   └── test/                # Unit and PostgreSQL integration tests
+├── web/
+│   └── app/                 # Next.js pages, cinematic intro, 2D/3D venue
+├── docs/                    # Product screenshots and seat-map evidence
+├── docker-compose.yml
+├── DECISIONS.md
+├── ANSWERS.md
+├── PERFORMANCE.md
+├── REVIEW.md
+└── result.md
 ```
 
-## Schema and constraints
-The migration CLI manages `users`, `auth_sessions`, `events`, `event_promotions`, `sections`, `seats`, `holds`, `hold_seats`, `hold_rate_limits`, `bookings`, `booking_seats`, booking status history, organizer seat-change audit, payment webhook receipts and processed-event keys, payment and ticket outboxes, fake refunds, `tickets`, `waitlist_entries`, and `notifications`.
+## Assessment documents
 
-Important database protections and indexes:
+- [DECISIONS.md](DECISIONS.md) — D1–D7 decisions and C1–C4 checkpoints.
+- [ANSWERS.md](ANSWERS.md) — Q1–Q7 calculations and reproduction command.
+- [PERFORMANCE.md](PERFORMANCE.md) — Report benchmark and query-plan comparison.
+- [REVIEW.md](REVIEW.md) — Review of the supplied Appendix D code.
+- [result.md](result.md) — Test results, responsive checks and remaining verification work.
 
-- `seats` has a unique `(event_id,row_label,number)` location and `(event_id,status,row_label,number)` availability index.
-- `holds` has a unique `(event_id,user_id,idempotency_key)` key; `hold_seats.seat_id` is unique for active holds and `booking_seats` has a `(booking_id,seat_id)` primary key. Hold creation, expiry and booking fulfillment run in an event-scoped PostgreSQL advisory-lock transaction, with unique active-seat constraints as a second line of defense.
-- `events.max_seats_per_booking` and waitlist seat counts have bounded `CHECK` constraints. Seat and event references are foreign keys.
-- Booking status has a `CHECK` constraint plus a transition trigger and append-only status history. Payment references, webhook event IDs, ticket `(booking_id,seat_id)` and ticket-outbox booking IDs are unique.
-- Money columns use integer poisha (`BIGINT`); section prices and event promotion values are read from the database.
-- Report indexes cover event/status/cursor order, paid booking dates, seat availability, refund lookup and trigram email search. Deep booking pages use `(created_at,id)` keyset cursors rather than `OFFSET`.
+### Seat-map evidence
 
-Authentication uses an opaque random session token in an `HttpOnly; SameSite=Lax` cookie; only its SHA-256 hash is stored in PostgreSQL. The browser does not store bearer tokens in local storage. Browser mutations also require the session's CSRF token.
+| Desktop (1280 px) | Mobile (360 px) |
+| --- | --- |
+| ![Desktop 2D seat map](docs/desktop-seat-map.png) | ![Mobile 2D seat map](docs/mobile-seat-map.png) |
 
-## Trade-offs
-Payments are simulated only and must not be used to collect real money. The local Compose secret is a public test value; production deployment requires a separately managed secret and an actual payment provider integration. Waitlist notifications are in-app only; no email provider is configured. Organizer accounts are provisioned explicitly rather than through public signup.
+## Trade-offs and unfinished work
 
-## Unfinished / verification limits
-`npm test` covers pricing, authentication primitives, webhook signing and the concurrency/payment acceptance tests TC-05/06/07/16 when run with PostgreSQL. The remaining Section 9 scenarios are not all automated end-to-end yet; see [result.md](./result.md) for what has actually been run and what remains. The latest host-specific benchmark measurements are recorded there and in [PERFORMANCE.md](./PERFORMANCE.md).
+- The current implementation is scoped to the seeded concert; venue sections, rows, prices and promotions are database-backed, but the frontend event ID and a few transactional lock paths still assume `winter-concert`. General multi-event routing and consistent lock scoping need further work.
+- WebSocket connections authenticate the session, but use a shared broadcast feed rather than event/user-scoped subscriptions. Stronger subscription authorization and replay/versioning are needed for multi-event use.
+- The waitlist and notifications are in-app; email and a real payment provider are outside the assessment scope.
+- The complete TC-01–TC-22 acceptance suite is not yet automated. Full browser reconnect, keyboard-only and WCAG contrast checks, late-payment recovery and payment/seat race edge cases remain to be verified. The existing benchmark does not establish a production SLA or separately verify constant SQL query counts.
+- The event-wide hold lock favors correctness for the demo over maximum throughput. Scaling to thousands of simultaneous viewers would require more granular concurrency control and dedicated event-based WebSocket fan-out.
 
-## Seat-map screenshots
-- [Mobile, 360 px](docs/mobile-seat-map.png)
-- [Desktop, 1280 px](docs/desktop-seat-map.png)
+**Actual time spent:** 21+ hours.
 
-## Actual hours
-Not tracked accurately in this workspace; record the actual hours spent before submission rather than estimating.
+---
+
+Built by Shyam Kumar.
