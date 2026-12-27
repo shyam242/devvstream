@@ -8,6 +8,17 @@ The project was built for the Dhaka Winter Concert full-stack assessment. The se
 
 ![STAGE opening sequence — Dhaka Winter Concert ticket](docs/intro-ticket.webp)
 
+## Public demo login
+
+These accounts are provided for testing the demo deployment.
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Organizer | `organizer@gmail.com` | `qwerty123456789` |
+| Test customer | `test@gmail.com` | `test12345678` |
+
+These credentials are intentionally public and are for the demo environment only.
+
 ## A look inside
 
 ### From the invitation to the venue
@@ -47,7 +58,7 @@ For local configuration, optionally copy `.env.example` to `.env` (`Copy-Item .e
 | API health check | http://localhost:4000/health |
 | WebSocket | ws://localhost:4000/ws |
 
-### Demo accounts
+### Local Docker demo accounts
 
 | Role | Email | Password |
 | --- | --- | --- |
