@@ -1,0 +1,34 @@
+{
+  "name": "concert-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "migrate": "node dist/migrate.js",
+    "promote-organizer": "node dist/promote-organizer.js",
+    "worker": "node dist/worker.js",
+    "benchmark": "node dist/benchmark.js",
+    "seed-large": "node dist/seed-large-cli.js",
+    "test": "tsx --test test/pricing.test.ts test/auth-payment.test.ts test/fake-payment.test.ts test/postgres.test.ts",
+    "answers": "tsx src/answers.ts"
+  },
+  "dependencies": {
+    "bullmq": "^6.9.3",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "ioredis": "^6.2.0",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

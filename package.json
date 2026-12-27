@@ -1,0 +1,14 @@
+{
+  "name": "dhaka-concert",
+  "private": true,
+  "workscripts": {},
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev --prefix api\" \"npm run dev --prefix web\"",
+    "build": "npm run build --prefix api && npm run build --prefix web",
+    "test": "npm run test --prefix api",
+    "answers": "npm run answers --prefix api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

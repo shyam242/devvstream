@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: concert
+      POSTGRES_USER: concert
+      POSTGRES_PASSWORD: concert
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U concert -d concert"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  migrate:
+    build: ./api
+    command: ["npm", "run", "migrate"]
+    environment:
+      DATABASE_URL: postgresql://concert:concert@postgres:5432/concert
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+  api:
+    build: ./api
+    environment:
+      DATABASE_URL: postgresql://concert:concert@postgres:5432/concert
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: development
+      WEB_ORIGIN: http://localhost:3000
+      FAKE_PAYMENT_ENABLED: "true"
+      FAKE_PAYMENT_WEBHOOK_SECRET: ${FAKE_PAYMENT_WEBHOOK_SECRET:-whsec_fullstack_test}
+      FAKE_PAYMENT_LATE_DELAY_MS: ${FAKE_PAYMENT_LATE_DELAY_MS:-540000}
+      PORT: 4000
+    ports:
+      - "4000:4000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  worker:
+    build: ./api
+    command: ["npm", "run", "worker"]
+    environment:
+      DATABASE_URL: postgresql://concert:concert@postgres:5432/concert
+      REDIS_URL: redis://redis:6379
+      FAKE_PAYMENT_WEBHOOK_SECRET: ${FAKE_PAYMENT_WEBHOOK_SECRET:-whsec_fullstack_test}
+      PAYMENT_WEBHOOK_URL: http://api:4000/webhooks/payment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+  web:
+    build: ./web
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:4000
+      NEXT_PUBLIC_WEB_URL: http://localhost:3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+volumes:
+  postgres_data:

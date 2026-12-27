@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <rect width="1280" height="720" fill="#f7f8fc"/>
+  <text x="40" y="58" font-family="Arial" font-size="28" font-weight="700" fill="#172033">Dhaka Winter Concert</text>
+  <text x="1120" y="58" font-family="Arial" font-size="16" fill="#176b3a">Live</text>
+  <rect x="80" y="90" width="820" height="46" rx="20" fill="#e5e7eb"/>
+  <text x="490" y="119" text-anchor="middle" font-family="Arial" font-size="16" fill="#172033">STAGE</text>
+  <g font-family="Arial" font-size="14" fill="#172033">
+    <text x="80" y="190">C</text>
+    <g stroke="#4b5563" fill="#fff">
+      <rect x="120" y="172" width="34" height="34" rx="6"/><rect x="158" y="172" width="34" height="34" rx="6"/>
+      <rect x="196" y="172" width="34" height="34" rx="6" fill="#d1d5db"/><rect x="234" y="172" width="34" height="34" rx="6"/>
+    </g>
+  </g>
+  <rect x="950" y="90" width="290" height="520" rx="12" fill="#fff" stroke="#ddd"/>
+  <text x="980" y="130" font-family="Arial" font-size="20" font-weight="700" fill="#172033">Selection</text>
+  <text x="980" y="170" font-family="Arial" font-size="16" fill="#172033">C-1 · C-2</text>
+  <rect x="980" y="530" width="230" height="46" rx="8" fill="#1d4ed8"/>
+  <text x="1095" y="559" text-anchor="middle" font-family="Arial" font-size="16" font-weight="700" fill="#fff">Hold seats</text>
+</svg>
