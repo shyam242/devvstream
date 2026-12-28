@@ -5,9 +5,13 @@ import { hashPassword } from "./auth.js";
 import { loadEventPromotions } from "./pricing-config.js";
 
 export async function seed() {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('winter-concert'))");
   const customerPasswordHash = await hashPassword("ConcertDemo!2026");
   const organizerPasswordHash = await hashPassword("OrganizerDemo!2026");
-  await pool.query(`
+  await client.query(`
     INSERT INTO users(id,email,name,role,password_hash)
     VALUES
       ('customer-1','seed-customer@seed.invalid','Seed Customer','customer',$1),
@@ -15,13 +19,18 @@ export async function seed() {
     ON CONFLICT (id) DO UPDATE
     SET password_hash=COALESCE(users.password_hash,EXCLUDED.password_hash)
   `, [customerPasswordHash, organizerPasswordHash]);
-  await pool.query("INSERT INTO events(id,name,starts_at,organizer_id) VALUES ('winter-concert','Dhaka Winter Concert','2027-01-15T13:00:00Z','organizer-1') ON CONFLICT (id) DO NOTHING");
+  const existingEvent = await client.query("SELECT 1 FROM events WHERE id='winter-concert'");
+  if (existingEvent.rowCount) {
+    await client.query("COMMIT");
+    return;
+  }
+  await client.query("INSERT INTO events(id,name,starts_at,organizer_id) VALUES ('winter-concert','Dhaka Winter Concert','2027-01-15T13:00:00Z','organizer-1') ON CONFLICT (id) DO NOTHING");
   for (const [id,name,price,capacity,earlyBirdRateBps] of [
     ["vip","VIP",350000,20,0],
     ["gold","GOLD",225000,48,1200],
     ["silver","SILVER",127500,90,1200]
   ] as [string,string,number,number,number][]) {
-    await pool.query(`
+    await client.query(`
       INSERT INTO sections(id,event_id,name,price_poisha,capacity,early_bird_rate_bps)
       VALUES ($1,'winter-concert',$2,$3,$4,$5)
       ON CONFLICT (id) DO UPDATE
@@ -29,7 +38,7 @@ export async function seed() {
         early_bird_rate_bps=EXCLUDED.early_bird_rate_bps
     `, [id,name,price,capacity,earlyBirdRateBps]);
   }
-  await pool.query(`
+  await client.query(`
     INSERT INTO event_promotions(
       event_id,code,kind,rate_bps,ends_at,minimum_seats,
       minimum_subtotal_poisha,cap_poisha,discount_name
@@ -46,10 +55,10 @@ export async function seed() {
       cap_poisha=EXCLUDED.cap_poisha,
       discount_name=EXCLUDED.discount_name
   `);
-  const promotions = await loadEventPromotions(pool, "winter-concert");
-  for (const row of ["A","B"]) for (let n=1;n<=10;n++) await pool.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','vip',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
-  for (const row of ["C","D","E","F"]) for (let n=1;n<=12;n++) await pool.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','gold',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
-  for (const row of ["G","H","J","K","L","M"]) for (let n=1;n<=15;n++) await pool.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','silver',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
+  const promotions = await loadEventPromotions(client, "winter-concert");
+  for (const row of ["A","B"]) for (let n=1;n<=10;n++) await client.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','vip',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
+  for (const row of ["C","D","E","F"]) for (let n=1;n<=12;n++) await client.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','gold',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
+  for (const row of ["G","H","J","K","L","M"]) for (let n=1;n<=15;n++) await client.query("INSERT INTO seats(id,event_id,section_id,row_label,number,status) VALUES ($1,'winter-concert','silver',$2,$3,'AVAILABLE') ON CONFLICT(id) DO NOTHING",[`${row}-${n}`,row,n]);
 
   const bookings=[
     ["B1","2026-12-30T17:45:00Z",["A-1","A-2"],null],
@@ -60,7 +69,7 @@ export async function seed() {
     ["B6","2027-01-10T06:30:00Z",["A-3","A-4","A-5","A-6","A-7","A-8"],null],
   ] as [string,string,string[],string|null][];
   for(const [id,atText,ids,coupon] of bookings){
-    const sr=await pool.query(`
+    const sr=await client.query(`
       SELECT s.id,s.row_label AS row,s.number,sec.name AS section,
         sec.price_poisha AS "pricePoisha",sec.early_bird_rate_bps AS "earlyBirdRateBps"
       FROM seats s JOIN sections sec ON sec.id=s.section_id
@@ -70,17 +79,22 @@ export async function seed() {
     if(!seats.length)continue;
     const at=new Date(atText);
     const p=priceBooking(seats,promotions,coupon,at);
-    const exists=await pool.query("SELECT id FROM bookings WHERE id=$1",[id]);
+    const exists=await client.query("SELECT id FROM bookings WHERE id=$1",[id]);
     if(!exists.rows[0]){
-      await pool.query(`INSERT INTO bookings(id,event_id,user_id,status,payment_ref,payable_poisha,gross_poisha,early_bird_poisha,
+      await client.query(`INSERT INTO bookings(id,event_id,user_id,status,payment_ref,payable_poisha,gross_poisha,early_bird_poisha,
         subtotal_poisha,discount_poisha,discount_name,service_fee_poisha,vat_poisha,held_at,expires_at,paid_at,created_at)
         VALUES($1,'winter-concert','customer-1','PAID',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [id,`PAY-${id}`,p.payablePoisha,p.gross,p.earlyBird,p.subtotal,p.discount,p.discountName,p.serviceFee,p.vat,at,new Date(at.getTime()+480000),at,at]);
       for(const seat of seats){
-        await pool.query("INSERT INTO booking_seats(booking_id,seat_id,net_price_poisha) VALUES($1,$2,$3)",[id,seat.id,p.netPrices[seat.id]]);
-        await pool.query("UPDATE seats SET status='SOLD' WHERE id=$1",[seat.id]);
-        await pool.query("INSERT INTO tickets(id,booking_id,seat_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[`${id}-${seat.id}`,id,seat.id]);
+        await client.query("INSERT INTO booking_seats(booking_id,seat_id,net_price_poisha) VALUES($1,$2,$3)",[id,seat.id,p.netPrices[seat.id]]);
+        await client.query("UPDATE seats SET status='SOLD' WHERE id=$1",[seat.id]);
+        await client.query("INSERT INTO tickets(id,booking_id,seat_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[`${id}-${seat.id}`,id,seat.id]);
       }
     }
   }
+  await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally { client.release(); }
 }

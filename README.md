@@ -49,7 +49,9 @@ cd devvstream
 docker compose up --build
 ```
 
-For local configuration, optionally copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in Bash). Compose supplies development defaults, waits for PostgreSQL and Redis, runs the migrations, and starts the API, worker and Next.js application. The API seeds the event and demo accounts on startup.
+From a clean clone, `docker compose up` also builds missing images and starts the same stack. The explicit `--build` is useful after changing the code.
+
+For local configuration, optionally copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in Bash). Compose supplies development defaults, waits for PostgreSQL and Redis, runs the migrations, and starts the API, worker and Next.js application. The API seeds the event and demo accounts on the first startup; subsequent startup preserves existing venue configuration.
 
 | Service | Address |
 | --- | --- |
@@ -90,7 +92,7 @@ To stop the application without removing the PostgreSQL volume, use `docker comp
 - The seeded event allows up to six seats per booking, with the limit loaded from the event configuration.
 - A selection must not create a new isolated free seat. An already isolated seat may still be booked.
 - An expired hold can be reclaimed during a new hold request without waiting for the worker.
-- An `Idempotency-Key` protects retries from creating duplicate holds. New keys are rate-limited to 10 per account per minute.
+- An `Idempotency-Key` protects retries from creating duplicate holds, even after expiry. Reusing a key for a different selection is rejected. New keys are rate-limited to 10 per account per minute, including rejected seat selections.
 
 ## Technology stack
 
@@ -124,7 +126,7 @@ Docker Compose also includes a one-off migration service that runs before the AP
 
 An application-level availability check is not enough: two customers could read the same free seat before either has committed. The hold route takes a PostgreSQL transaction advisory lock keyed by event ID, releases expired holds, checks the complete selection and evaluates the lonely-seat rule before committing. A unique active hold-seat key provides another safeguard.
 
-Locking the event rather than only the selected seats also prevents conflicting changes to neighbouring seats, an important edge case for the lonely-seat rule. The trade-off is additional contention during a popular event's sale; finer-grained row locking would increase concurrency but requires careful coordination across rows.
+Locking the event rather than only the selected seats also prevents conflicting changes to neighbouring seats, an important edge case for the lonely-seat rule. All inventory-changing paths share the same event lock, including expiry, waitlist offers, cancellation and payment. The trade-off is additional contention during a popular event's sale; finer-grained row locking would increase concurrency but requires careful coordination across rows.
 
 ### Real-time seat map
 
@@ -140,11 +142,11 @@ The booking becomes paid only after a verified success webhook. Payment confirma
 
 ### Authentication and access control
 
-The app uses opaque sessions instead of JWTs. The browser receives an HttpOnly, SameSite=Lax cookie (Secure in production); PostgreSQL stores the SHA-256 hash of the session token. Passwords use salted scrypt hashing, and authenticated mutations require a CSRF token. REST booking lookups are scoped to the customer, and organizer routes check event ownership. WebSocket connections validate the session before joining the live feed.
+The app uses opaque sessions instead of JWTs. The browser receives an HttpOnly, SameSite=Lax cookie (Secure in production); PostgreSQL stores the SHA-256 hash of the session token. Passwords use salted scrypt hashing, and authenticated mutations require a CSRF token. REST booking lookups are scoped to the customer, and organizer routes check event ownership. WebSocket connections validate the session and requested event before joining an event-scoped live feed; booking changes are limited to the owning customer and authorized event organizer. Sessions were chosen because they can be revoked on logout without putting a long-lived bearer token into browser storage.
 
 ## Pricing and refunds
 
-All monetary calculations use integer **poisha** (100 poisha = 1 BDT). The pure function `price_booking(seats, promotions, coupon, at)` in [api/src/pricing.ts](api/src/pricing.ts) has no database or clock dependency; promotions and section prices are supplied from PostgreSQL. The price is evaluated at hold creation time.
+All monetary calculations use integer **poisha** (100 poisha = 1 BDT). The pure function `price_booking(seats, promotions, coupon, at)` in [api/src/pricing.ts](api/src/pricing.ts) has no database or clock dependency; promotions and section prices are supplied from PostgreSQL. The price is evaluated at hold creation time. New holds also capture their seat prices and promotions so a later configuration change cannot alter the quote.
 
 | Section | Rows | Capacity | Base price (BDT) |
 | --- | --- | ---: | ---: |
@@ -175,7 +177,7 @@ The numbered SQL migrations in [api/migrations](api/migrations) define the schem
 | `users`, `auth_sessions` | Unique email; hashed session token primary key; session expiry index |
 | `events` → `sections` → `seats` | Foreign keys, unique event/row/seat number, availability index |
 | `event_promotions` | Event/code primary key; bounded rates, minimums and optional caps |
-| `holds` → `hold_seats` | Unique event/user/idempotency key; unique active hold seat; event advisory lock |
+| `holds` → `hold_seats` | Unique event/user/idempotency key; immutable requested-seat history and pricing snapshot; unique active hold seat; event advisory lock |
 | `hold_rate_limits` | Per-user request window and count |
 | `bookings` → `booking_seats` | Unique payment reference, composite booking/seat key, net prices and cancellation timestamps |
 | `booking_status_history` | Status check and transition trigger record changes and reject illegal edges |
@@ -196,9 +198,9 @@ Once Compose is running, execute the test suite with one command:
 docker compose exec -T api npm test
 ```
 
-This includes real HTTP requests and parallel PostgreSQL connections for TC-05, TC-06, TC-07 and TC-16, as well as pricing, authentication and signature tests. The standalone root `npm test` command skips the PostgreSQL integration group if neither `TEST_DATABASE_URL` nor `DATABASE_URL` is configured.
+This includes real HTTP requests and parallel PostgreSQL connections for TC-05, TC-06, TC-07 and TC-16, plus regression cases for expiry, idempotency, rate limits, frozen pricing, out-of-order payment, unauthorized access and late-payment conflicts. Unit tests cover lonely-seat selection, exact pricing/refund boundaries, authentication and signatures. The standalone root `npm test` command skips the PostgreSQL integration group if neither `TEST_DATABASE_URL` nor `DATABASE_URL` is configured.
 
-The repository's last recorded run on 27 December 2026 was **16 passed, 0 failed, 0 skipped**. That is the result of the current automated suite, not a claim that all 22 acceptance scenarios have been automated. See [result.md](result.md) for the exact coverage and gaps.
+The original full local Compose run on 27 December 2026 was **16 passed, 0 failed, 0 skipped**. The expanded suite must be rerun against Compose to verify the new integration cases; the latest standalone verification is documented in result.md. Neither run establishes complete end-to-end coverage of all 22 acceptance scenarios. See [result.md](result.md) for the exact coverage and gaps.
 
 For a local Node.js development environment, install the package dependencies in the root, `api` and `web` directories with `npm ci` before running the scripts. Calculate the answers and build both applications with:
 
@@ -292,9 +294,9 @@ The local stack uses the Appendix C test secret by default. Use a separate rando
 
 ## Trade-offs and unfinished work
 
-- The current implementation is scoped to the seeded concert; venue sections, rows, prices and promotions are database-backed, but the frontend event ID and a few transactional lock paths still assume `winter-concert`. General multi-event routing and consistent lock scoping need further work.
-- WebSocket connections authenticate the session, but use a shared broadcast feed rather than event/user-scoped subscriptions. Stronger subscription authorization and replay/versioning are needed for multi-event use.
-- The waitlist and notifications are in-app; email and a real payment provider are outside the assessment scope.
+- The seeded concert is the default event; alternative venues can be opened with `/?eventId=EVENT_ID`. Sections, rows, prices and promotions are database-backed, and locks and WebSocket subscriptions are scoped to the event. There is no event discovery or event-creation UI.
+- WebSocket delivery uses event-scoped subscriptions and full snapshot recovery, not a persisted sequence/replay log. Cross-instance session revocation and streaming backpressure are still production hardening work.
+- The waitlist and notifications are in-app; the first eligible queued customer receives a legal consecutive selection before a new hold can take those seats. Non-consecutive waitlist allocations, email and a real payment provider are outside the assessment scope.
 - The complete TC-01–TC-22 acceptance suite is not yet automated. Full browser reconnect, keyboard-only and WCAG contrast checks, late-payment recovery and payment/seat race edge cases remain to be verified. The existing benchmark does not establish a production SLA or separately verify constant SQL query counts.
 - The event-wide hold lock favors correctness for the demo over maximum throughput. Scaling to thousands of simultaneous viewers would require more granular concurrency control and dedicated event-based WebSocket fan-out.
 

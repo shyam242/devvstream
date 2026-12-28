@@ -12,11 +12,12 @@ test("PostgreSQL concurrent hold and payment acceptance paths", { skip: !integra
   if (process.env.TEST_DATABASE_URL) {
     process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
   }
-  const [{ httpServer }, { pool, migrate }, { hashSessionToken }, { processTicketOutbox }] = await Promise.all([
+  const [{ httpServer }, { pool, migrate }, { hashSessionToken }, { processTicketOutbox }, { setServerNow }] = await Promise.all([
     import("../src/server.js"),
     import("../src/db.js"),
     import("../src/auth.js"),
-    import("../src/payment-jobs.js")
+    import("../src/payment-jobs.js"),
+    import("../src/time.js")
   ]);
   await migrate();
 
@@ -162,6 +163,43 @@ test("PostgreSQL concurrent hold and payment acceptance paths", { skip: !integra
       }
     });
 
+    await t.test("TC-14 and TC-15: exact expiry and same-key retry on real routes", async () => {
+      const first = await makeSession();
+      const second = await makeSession();
+      const ids = [seatId("C",1),seatId("C",2)];
+      const now = new Date();
+      setServerNow(() => now);
+      try {
+        const requests = await Promise.all([
+          post("/holds",first,{eventId,seats:ids},"same-key"),
+          post("/holds",first,{eventId,seats:ids},"same-key")
+        ]);
+        assert.deepEqual(requests.map(r=>r.status).sort(),[200,201]);
+        assert.deepEqual(requests[0].body,requests[1].body);
+        assert.equal(Number((await pool.query("SELECT count(*) FROM holds WHERE event_id=$1 AND idempotency_key='same-key'",[eventId])).rows[0].count),1);
+        const mismatch = await post("/holds",first,{eventId,seats:[seatId("C",3)]},"same-key");
+        assert.equal(mismatch.status,409);
+        setServerNow(()=>new Date(now.getTime()+480000));
+        const released = await get(`/events/${eventId}/seats`,second);
+        assert.ok(released.body.seats.filter((seat:{id:string;status:string})=>ids.includes(seat.id)).every((seat:{status:string})=>seat.status==="AVAILABLE"));
+        assert.equal((await post("/holds",second,{eventId,seats:ids},"after-expiry")).status,201);
+        const old = await post("/holds",first,{eventId,seats:ids},"same-key");
+        assert.equal(old.status,200);
+        assert.deepEqual(old.body,requests[0].body);
+      } finally {
+        setServerNow(()=>new Date());
+        await pool.query("DELETE FROM holds WHERE event_id=$1",[eventId]);
+        await pool.query("UPDATE seats SET status='AVAILABLE' WHERE event_id=$1",[eventId]);
+      }
+    });
+
+    await t.test("rejected hold attempts count toward the account rate limit",async()=>{
+      const session=await makeSession();
+      const ids=Array.from({length:7},(_,i)=>seatId("C",i+1));
+      for(let i=0;i<10;i++) assert.equal((await post("/holds",session,{eventId,seats:ids},`invalid-${i}`)).status,422);
+      assert.equal((await post("/holds",session,{eventId,seats:ids},"invalid-eleventh")).status,429);
+    });
+
     await t.test("hold rate limit: the eleventh new hold is rejected", async () => {
       const session = users[91];
       for (let attempt = 0; attempt < 10; attempt++) {
@@ -231,6 +269,16 @@ test("PostgreSQL concurrent hold and payment acceptance paths", { skip: !integra
       assert.equal(state.rows[0].status, "PAID");
       assert.equal(state.rows[0].tickets, 1);
       assert.equal(state.rows[0].receipts, 3);
+      const failedRaw = JSON.stringify({...event,event_id:`tc17-${randomUUID()}`,type:"payment.failed"});
+      const failTs = String(Math.floor(Date.now()/1000));
+      const failed = await fetch(`${apiUrl}/webhooks/payment`,{method:"POST",headers:{
+        "Content-Type":"application/json","X-Timestamp":failTs,"X-Signature":signPaymentWebhook("whsec_fullstack_test",failTs,failedRaw)
+      },body:failedRaw});
+      assert.equal(failed.status,200);
+      assert.equal((await pool.query("SELECT status FROM bookings WHERE id=$1",[bookingId])).rows[0].status,"PAID");
+      assert.equal((await get(`/bookings/${bookingId}`,users[0])).status,404);
+      assert.equal((await get(`/organizer/events/${eventId}/reports/daily`,users[0])).status,403);
+
 
       const todayInDhaka = new Date().toLocaleDateString("en-CA", {
         timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit"
@@ -249,6 +297,55 @@ test("PostgreSQL concurrent hold and payment acceptance paths", { skip: !integra
       assert.equal(report.body.days.length, 3);
       assert.equal(report.body.days.filter((day: { bookings: number }) => day.bookings === 0).length, 2);
     });
+    await t.test("hold pricing remains fixed if section configuration changes",async()=>{
+      const session=await makeSession();
+      const hold=await post("/holds",session,{eventId,seats:[seatId("C",6)]},"snapshot");
+      assert.equal(hold.status,201);
+      try {
+        const original=await post(`/holds/${hold.body.holdId}/price`,session,{});
+        assert.equal(original.status,200);
+        await pool.query("UPDATE sections SET price_poisha=20000 WHERE event_id=$1",[eventId]);
+        const changed=await post(`/holds/${hold.body.holdId}/price`,session,{});
+        assert.equal(changed.status,200);
+        assert.deepEqual(changed.body,original.body);
+      } finally {
+        await pool.query("UPDATE sections SET price_poisha=10000 WHERE event_id=$1",[eventId]);
+        await pool.query("DELETE FROM holds WHERE id=$1",[hold.body.holdId]);
+        await pool.query("UPDATE seats SET status='AVAILABLE' WHERE id=$1",[seatId("C",6)]);
+      }
+    });
+
+    await t.test("TC-18: late success cannot steal seats that were sold again", async () => {
+      const first=await makeSession(), second=await makeSession();
+      const ids=[seatId("C",1),seatId("C",2)];
+      const now=new Date();
+      setServerNow(()=>now);
+      const pay=async (id:string) => {
+        const booking=(await pool.query("SELECT payment_ref,payable_poisha FROM bookings WHERE id=$1",[id])).rows[0];
+        const raw=JSON.stringify({event_id:randomUUID(),type:"payment.succeeded",payment_ref:booking.payment_ref,amount:Number(booking.payable_poisha)/100});
+        const timestamp=String(Math.floor((now.getTime()+540000)/1000));
+        const response=await fetch(`${apiUrl}/webhooks/payment`, {method:"POST",headers:{"Content-Type":"application/json","X-Timestamp":timestamp,"X-Signature":signPaymentWebhook("whsec_fullstack_test",timestamp,raw)},body:raw});
+        assert.equal(response.status,200);
+        return await response.json() as {status:string};
+      };
+      try {
+        const h1=await post("/holds",first,{eventId,seats:ids},"late-first");
+        assert.equal(h1.status,201);
+        const b1=await post("/bookings",first,{holdId:h1.body.holdId});
+        assert.equal(b1.status,201);
+        setServerNow(()=>new Date(now.getTime()+540000));
+        const h2=await post("/holds",second,{eventId,seats:ids},"late-second");
+        assert.equal(h2.status,201);
+        const b2=await post("/bookings",second,{holdId:h2.body.holdId});
+        assert.equal(b2.status,201);
+        assert.equal((await pay(b2.body.bookingId)).status,"PAID");
+        assert.equal((await pay(b1.body.bookingId)).status,"REFUND_DUE");
+        const state=await pool.query("SELECT status FROM seats WHERE id=ANY($1::text[])",[ids]);
+        assert.ok(state.rows.every(row=>row.status==="SOLD"));
+        assert.equal((await get(`/bookings/${b2.body.bookingId}`,second)).body.status,"PAID");
+      } finally { setServerNow(()=>new Date()); }
+    });
+
   } finally {
     if (server.listening) await new Promise<void>((resolve, reject) => {
       server.close(error => error ? reject(error) : resolve());
@@ -256,17 +353,16 @@ test("PostgreSQL concurrent hold and payment acceptance paths", { skip: !integra
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      if (bookingId) {
-        await client.query("DELETE FROM tickets WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM ticket_outbox WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM payment_delivery_outbox WHERE payment_ref IN (SELECT payment_ref FROM bookings WHERE id=$1)", [bookingId]);
-        await client.query("DELETE FROM processed_payment_events WHERE payment_ref IN (SELECT payment_ref FROM bookings WHERE id=$1)", [bookingId]);
-        await client.query("DELETE FROM payment_webhook_receipts WHERE payment_ref IN (SELECT payment_ref FROM bookings WHERE id=$1)", [bookingId]);
-        await client.query("DELETE FROM fake_payment_submissions WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM booking_status_history WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM booking_seats WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM fake_refunds WHERE booking_id=$1", [bookingId]);
-        await client.query("DELETE FROM bookings WHERE id=$1", [bookingId]);
+      const fixture = await client.query<{id:string}>("SELECT id FROM bookings WHERE event_id=$1",[eventId]);
+      const fixtureIds = fixture.rows.map(row=>row.id);
+      if (fixtureIds.length) {
+        for (const table of ["tickets","ticket_outbox","fake_payment_submissions","booking_status_history","booking_seats","fake_refunds"]) {
+          await client.query(`DELETE FROM ${table} WHERE booking_id=ANY($1::text[])`,[fixtureIds]);
+        }
+        for (const table of ["payment_delivery_outbox","processed_payment_events","payment_webhook_receipts"]) {
+          await client.query(`DELETE FROM ${table} WHERE payment_ref IN (SELECT payment_ref FROM bookings WHERE id=ANY($1::text[]))`,[fixtureIds]);
+        }
+        await client.query("DELETE FROM bookings WHERE id=ANY($1::text[])",[fixtureIds]);
       }
       await client.query("DELETE FROM holds WHERE event_id=$1", [eventId]);
       await client.query("DELETE FROM seats WHERE event_id=$1", [eventId]);

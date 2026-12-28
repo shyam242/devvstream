@@ -1,5 +1,9 @@
 # Test and benchmark results
 
+## Follow-up regression changes (28 December 2026)
+
+Added rule tests for TC-01–04, exact pricing tests for TC-09, TC-10 and TC-13, and PostgreSQL route tests for TC-14–15, TC-17–18 and TC-20, plus fixed-price snapshots and unsuccessful hold throttling. Standalone run: **20 passed, 0 failed, 1 skipped** (PostgreSQL integration group); backend TypeScript compilation passed. The expanded PostgreSQL suite is not yet rerun in Compose. The measurements below are from the original full run.
+
 Last run: 2026-12-27, against the local Docker Compose stack and its persistent PostgreSQL database. The test/benchmark fixture is development-only; the existing database volume and additive `bulk-event` fixture were preserved.
 
 ## Automated tests

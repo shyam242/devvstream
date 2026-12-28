@@ -67,6 +67,9 @@ export function price_booking(
     if (!Number.isSafeInteger(seat.number) || seat.number < 1) {
       throw new Error(`Seat ${seat.id} must have a positive seat number`);
     }
+    if (!Number.isInteger(seat.earlyBirdRateBps) || seat.earlyBirdRateBps < 0 || seat.earlyBirdRateBps > 10000) {
+      throw new Error(`Seat ${seat.id} has an invalid early-bird rate`);
+    }
     ids.add(seat.id);
   }
 
@@ -87,8 +90,9 @@ export function price_booking(
   let discount = 0;
   let discountName: PriceResult["discountName"] = null;
   const groupPromotion = promotions.find(promotion => promotion.kind === "GROUP");
-  if (groupPromotion && isPromotionActive(groupPromotion, at) && seats.length >= groupPromotion.minimumSeats) {
-    discount = percentageBps(subtotal, groupPromotion.rateBps);
+  if (groupPromotion && isPromotionActive(groupPromotion, at) && seats.length >= groupPromotion.minimumSeats && subtotal >= groupPromotion.minimumSubtotalPoisha) {
+    const groupDiscount = percentageBps(subtotal, groupPromotion.rateBps);
+    discount = groupPromotion.capPoisha === null ? groupDiscount : Math.min(groupDiscount,groupPromotion.capPoisha);
     discountName = groupPromotion.discountName;
   }
   let couponStatus: PriceResult["couponStatus"] = "NONE";
@@ -100,7 +104,7 @@ export function price_booking(
     couponStatus = "INVALID_CODE";
   } else if (normalizedCoupon && couponPromotion && !isPromotionActive(couponPromotion, at)) {
     couponStatus = "CUTOFF_PASSED";
-  } else if (normalizedCoupon && couponPromotion && subtotal < couponPromotion.minimumSubtotalPoisha) {
+  } else if (normalizedCoupon && couponPromotion && (subtotal < couponPromotion.minimumSubtotalPoisha || seats.length < couponPromotion.minimumSeats)) {
     couponStatus = "MINIMUM_NOT_MET";
   } else if (normalizedCoupon && couponPromotion) {
     const calculatedDiscount = percentageBps(subtotal, couponPromotion.rateBps);
@@ -132,8 +136,8 @@ export function price_booking(
     return {
       seat,
       afterEarlyPrice: afterEarly[index],
-      discountShare: Number(numerator / BigInt(subtotal)),
-      remainder: numerator % BigInt(subtotal)
+      discountShare: subtotal === 0 ? 0 : Number(numerator / BigInt(subtotal)),
+      remainder: subtotal === 0 ? 0n : numerator % BigInt(subtotal)
     };
   });
   let remainingDiscount = discount - shares.reduce((sum, share) => sum + share.discountShare, 0);

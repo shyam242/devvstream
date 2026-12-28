@@ -9,7 +9,7 @@ import type { VenueSeat } from "./components/Venue3D";
 import { formatMoneyLabel } from "./currency";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
-const EVENT_ID = "winter-concert";
+const DEFAULT_EVENT_ID = "winter-concert";
 const Venue3D = dynamic(() => import("./components/Venue3D"), {
   ssr: false,
   loading: () => <div className="venue-loading" role="status">Preparing the 3D venue…</div>
@@ -17,7 +17,7 @@ const Venue3D = dynamic(() => import("./components/Venue3D"), {
 
 type User = { id: string; email: string; role: "customer" | "organizer"; name: string };
 type Seat = VenueSeat;
-type Hold = { holdId: string; expiresAt: string; seats: string[] };
+type Hold = { holdId: string; eventId?: string; expiresAt: string; seats: string[] };
 type Booking = {
   id: string;
   status: string;
@@ -122,6 +122,13 @@ function formatCountdown(seconds: number) {
 }
 
 export default function Page() {
+  const [eventId, setEventId] = useState(DEFAULT_EVENT_ID);
+  const [eventDetails,setEventDetails] = useState<{name:string;starts_at:string}|null>(null);
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get("eventId");
+    if (requested) setEventId(requested);
+  }, []);
+  const eventPath = encodeURIComponent(eventId);
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [showIntro, setShowIntro] = useState(true);
@@ -138,6 +145,8 @@ export default function Page() {
   const [selected, setSelected] = useState<string[]>([]);
   const selectedRef = useRef(selected);
   const pendingHoldSeatIdsRef = useRef<string[]>([]);
+  const holdAttemptRef = useRef<{ selection: string; key: string } | null>(null);
+  const holdInFlight = useRef(false);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [clockTick, setClockTick] = useState(Date.now());
   const [activeHold, setActiveHold] = useState<Hold | null>(null);
@@ -157,8 +166,23 @@ export default function Page() {
   const [organizerBookingFrom, setOrganizerBookingFrom] = useState("");
   const [organizerBookingTo, setOrganizerBookingTo] = useState("");
   const [organizerBookingsLoading, setOrganizerBookingsLoading] = useState(false);
-  const [reportFrom, setReportFrom] = useState("2026-01-01");
-  const [reportTo, setReportTo] = useState("2027-01-01");
+  const [reportFrom, setReportFrom] = useState("2026-01-15");
+  const [reportTo, setReportTo] = useState("2027-01-15");
+  const reportRangeRef = useRef({from:reportFrom,to:reportTo});
+  useEffect(()=>{reportRangeRef.current={from:reportFrom,to:reportTo};},[reportFrom,reportTo]);
+  useEffect(()=>{
+    let active=true;
+    request<{name:string;starts_at:string}>(`/events/${eventPath}/summary`).then(event=>{
+      if(!active)return;
+      setEventDetails(event);
+      const to=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Dhaka",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date(event.starts_at));
+      const from=new Date(Date.parse(to+"T00:00:00Z")-365*86400000).toISOString().slice(0,10);
+      reportRangeRef.current={from,to};
+      setReportFrom(from);setReportTo(to);
+    }).catch(()=>{if(active)setEventDetails(null);});
+    return()=>{active=false};
+  },[eventPath]);
+  const eventDate=eventDetails?new Date(eventDetails.starts_at).toLocaleDateString("en-BD",{day:"numeric",month:"long",year:"numeric",timeZone:"Asia/Dhaka"}):"Event booking";
   const [reportLoading, setReportLoading] = useState(false);
   const [organizerTab, setOrganizerTab] = useState<"overview" | "bookings" | "seats" | "analytics">("overview");
   const [organizerSeatId, setOrganizerSeatId] = useState<string | null>(null);
@@ -180,9 +204,9 @@ export default function Page() {
     ? ({
       APPLIED: `${normalizedCoupon} applied.`,
       BETTER_DISCOUNT: `${normalizedCoupon} is eligible, but the ${couponQuote.price.discountName || "current"} discount is at least as good. That discount remains active.`,
-      MINIMUM_NOT_MET: `${normalizedCoupon} requires a subtotal of at least 500,000 poisha (BDT 5,000.00).`,
-      CUTOFF_PASSED: `${normalizedCoupon} expired at 00:00 on 10 January 2027, Asia/Dhaka time.`,
-      INVALID_CODE: "That code is not recognized. STAGE15 is the available coupon.",
+      MINIMUM_NOT_MET: `This booking does not meet ${normalizedCoupon}’s minimum subtotal.`,
+      CUTOFF_PASSED: `${normalizedCoupon} is not active at the time this hold was created.`,
+      INVALID_CODE: "That code is not recognized for this event.",
       NONE: ""
     } as const)[couponQuote.couponStatus]
     : "";
@@ -210,13 +234,13 @@ export default function Page() {
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const selectedGrossPoisha = seats
     .filter(seat => selected.includes(seat.id))
-    .reduce((sum, seat) => sum + seat.price_poisha, 0);
+    .reduce((sum, seat) => sum + Number(seat.price_poisha), 0);
 
   const refreshData = useCallback(async () => {
     if (!user) return;
     try {
       const [seatData, holdData, bookingData, waitlistData, notificationData] = await Promise.all([
-        request<{ seats: Seat[]; maxSeats: number; serverTime: string }>(`/events/${EVENT_ID}/seats`),
+        request<{ seats: Seat[]; maxSeats: number; serverTime: string }>(`/events/${eventPath}/seats`),
         request<{ holds: Hold[]; serverTime: string }>("/holds"),
         request<{ bookings: Booking[] }>("/bookings"),
         request<{ entries: WaitlistEntry[] }>("/waitlist"),
@@ -232,7 +256,10 @@ export default function Page() {
       setWaitlistSection(current => sectionIds.includes(current) ? current : sectionIds[0] || "");
       setActiveSection(current => current === "all" || sectionIds.includes(current) ? current : "all");
       setWaitlistCount(current => Math.min(current, seatData.maxSeats));
+      const unavailable = selectedRef.current.filter(id => seatData.seats.some(seat => seat.id === id && seat.status !== "AVAILABLE") && !pendingHoldSeatIdsRef.current.includes(id));
+      if (unavailable.length) setMessage(`${unavailable.join(", ")} no longer available. Your other selected seats were kept.`);
       setSelected(current => current.filter(id => seatData.seats.some(seat => seat.id === id && seat.status === "AVAILABLE")));
+      holdData.holds = holdData.holds.filter(hold => hold.eventId === eventId);
       const currentHold = activeHoldRef.current;
       if (currentHold
         && !holdData.holds.some(hold => hold.holdId === currentHold.holdId)
@@ -248,9 +275,9 @@ export default function Page() {
 
       if (user.role === "organizer") {
         const [daily, bySection, bookingList] = await Promise.all([
-          request<{ days: typeof dailyReport }>(`/organizer/events/${EVENT_ID}/reports/daily`),
-          request<{ sections: typeof sectionReport }>(`/organizer/events/${EVENT_ID}/reports/sections`),
-          request<OrganizerBookingsPage>(`/organizer/events/${EVENT_ID}/bookings?limit=100`)
+          request<{ days: typeof dailyReport }>(`/organizer/events/${eventPath}/reports/daily?${new URLSearchParams(reportRangeRef.current)}`),
+          request<{ sections: typeof sectionReport }>(`/organizer/events/${eventPath}/reports/sections`),
+          request<OrganizerBookingsPage>(`/organizer/events/${eventPath}/bookings?limit=100`)
         ]);
         setDailyReport(daily.days);
         setSectionReport(bySection.sections);
@@ -260,7 +287,7 @@ export default function Page() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not refresh account data");
     }
-  }, [user]);
+  }, [user, eventId, eventPath]);
 
   async function loadOrganizerBookings(append: boolean) {
     if (organizerBookingsLoading) return;
@@ -274,7 +301,7 @@ export default function Page() {
       if (organizerBookingTo) params.set("to", organizerBookingTo);
       if (append && organizerBookingsNextCursor) params.set("cursor", organizerBookingsNextCursor);
       const result = await request<OrganizerBookingsPage>(
-        `/organizer/events/${EVENT_ID}/bookings?${params.toString()}`
+        `/organizer/events/${eventPath}/bookings?${params.toString()}`
       );
       setOrganizerBookings(current => append
         ? [...current, ...result.bookings]
@@ -293,7 +320,7 @@ export default function Page() {
     try {
       const params = new URLSearchParams({ from: reportFrom, to: reportTo });
       const result = await request<{ days: typeof dailyReport }>(
-        `/organizer/events/${EVENT_ID}/reports/daily?${params.toString()}`
+        `/organizer/events/${eventPath}/reports/daily?${params.toString()}`
       );
       setDailyReport(result.days);
     } catch (cause) {
@@ -345,7 +372,7 @@ export default function Page() {
     let reconnectTimer: number | undefined;
     const connect = () => {
       if (stopped) return;
-      const nextSocket = new WebSocket(`${API.replace(/^http/, "ws")}/ws`);
+      const nextSocket = new WebSocket(`${API.replace(/^http/, "ws")}/ws?eventId=${encodeURIComponent(eventId)}`);
       socket = nextSocket;
       nextSocket.onopen = () => {
         if (socket !== nextSocket) return;
@@ -370,7 +397,7 @@ export default function Page() {
           void refreshData();
           return;
         }
-        if (payload.type === "seat_changed" && payload.eventId === EVENT_ID && payload.changes) {
+        if (payload.type === "seat_changed" && payload.eventId === eventId && payload.changes) {
           const changes = new Map(payload.changes.map(change => [change.seatId, change.status]));
           const ownPendingHold = new Set(pendingHoldSeatIdsRef.current);
           const newlyUnavailable = payload.changes.filter(change =>
@@ -415,7 +442,7 @@ export default function Page() {
         socket.close();
       }
     };
-  }, [user, refreshData]);
+  }, [user, refreshData, eventId]);
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -459,15 +486,21 @@ export default function Page() {
   }
 
   async function holdSeats() {
+    if (holdInFlight.current) return;
+    holdInFlight.current = true;
+    const selection = JSON.stringify([eventId, ...[...selected].sort()]);
+    if (holdAttemptRef.current?.selection !== selection) holdAttemptRef.current = { selection, key: crypto.randomUUID() };
+    const key = holdAttemptRef.current.key;
     setBusy(true);
     setError("");
     pendingHoldSeatIdsRef.current = [...selected];
     try {
       const hold = await request<Hold>("/holds", {
         method: "POST",
-        headers: { "Idempotency-Key": crypto.randomUUID() },
-        body: JSON.stringify({ eventId: EVENT_ID, seats: selected })
+        headers: { "Idempotency-Key": key },
+        body: JSON.stringify({ eventId, seats: selected })
       }, csrfToken);
+      holdAttemptRef.current = null;
       setActiveHold(hold);
       setSelected([]);
       setCouponCode("");
@@ -476,6 +509,7 @@ export default function Page() {
       await refreshData();
     } catch (cause) {
       const apiError = cause as ApiError;
+      if (apiError.status >= 400 && apiError.status < 500) holdAttemptRef.current = null;
       const conflicts = apiError.violations?.filter(violation => violation.ruleId === "SEAT_TAKEN") || [];
       const unavailable = [...new Set(conflicts.flatMap(violation => violation.seats))];
       if (unavailable.length) {
@@ -487,6 +521,7 @@ export default function Page() {
       }
     } finally {
       pendingHoldSeatIdsRef.current = [];
+      holdInFlight.current = false;
       setBusy(false);
     }
   }
@@ -537,7 +572,7 @@ export default function Page() {
     try {
       const result = await request<{ position: number }>("/waitlist", {
         method: "POST",
-        body: JSON.stringify({ eventId: EVENT_ID, sectionId: waitlistSection, seatCount: waitlistCount })
+        body: JSON.stringify({ eventId, sectionId: waitlistSection, seatCount: waitlistCount })
       }, csrfToken);
       setMessage(`Added to the ${sections.find(section => section.id === waitlistSection)?.name} waitlist at position ${result.position}.`);
       await refreshData();
@@ -602,7 +637,7 @@ export default function Page() {
     setError("");
     try {
       await request<{ seatId: string; status: string }>(
-        `/organizer/events/${EVENT_ID}/seats/${encodeURIComponent(seat.id)}/status`,
+        `/organizer/events/${eventPath}/seats/${encodeURIComponent(seat.id)}/status`,
         { method: "PATCH", body: JSON.stringify({ status }) },
         csrfToken
       );
@@ -622,7 +657,7 @@ export default function Page() {
     setError("");
     try {
       const result = await request<{ refundPoisha: number }>(
-        `/organizer/events/${EVENT_ID}/bookings/${encodeURIComponent(bookingId)}/refund/complete`,
+        `/organizer/events/${eventPath}/bookings/${encodeURIComponent(bookingId)}/refund/complete`,
         { method: "PATCH", body: "{}" },
         csrfToken
       );
@@ -638,7 +673,7 @@ export default function Page() {
   if (!authChecked) {
     return (
       <>
-        {showIntro && <CinematicExperience eventId={EVENT_ID} onSkipIntro={skipIntro} />}
+        {showIntro && <CinematicExperience eventId={eventId} onSkipIntro={skipIntro} />}
         <main id="booking" className="auth-shell" tabIndex={-1}>
           <p className="subtle" role="status">Checking your session…</p>
         </main>
@@ -649,9 +684,9 @@ export default function Page() {
   if (!user) {
     return (
       <>
-        {showIntro && <CinematicExperience eventId={EVENT_ID} onSkipIntro={skipIntro} />}
+        {showIntro && <CinematicExperience eventId={eventId} onSkipIntro={skipIntro} />}
         <main id="booking" className="auth-shell" tabIndex={-1}>
-          <span className="booking-kicker">Dhaka · 15 January 2027</span>
+          <span className="booking-kicker">{eventDate}</span>
           <h1>Be there.</h1>
           <p className="subtle">Sign in to choose your seats and manage your booking.</p>
           {error && <div className="error" role="alert">{error}</div>}
@@ -717,7 +752,7 @@ export default function Page() {
           <div className="organizer-content">
             <header className="organizer-header">
               <div>
-                <span className="booking-kicker">DHAKA WINTER CONCERT · ORGANIZER</span>
+                <span className="booking-kicker">{eventDetails?.name ?? "Event"} · ORGANIZER</span>
                 <h1>{organizerTab === "overview" ? "BEHIND THE STAGE." : organizerTab.toUpperCase()}</h1>
                 <p className="subtle">Manage bookings, live seating and event performance.</p>
               </div>
@@ -886,13 +921,13 @@ export default function Page() {
 
   return (
     <>
-    {showIntro && <CinematicExperience eventId={EVENT_ID} onSkipIntro={skipIntro} />}
+    {showIntro && <CinematicExperience eventId={eventId} onSkipIntro={skipIntro} />}
     <main id="booking" className="consumer-shell" tabIndex={-1}>
       <header className="topbar consumer-topbar">
         <span className="consumer-brand">STAGE.</span>
         <div className="consumer-event-title">
-          <span className="booking-kicker">DHAKA · 15 JANUARY 2027</span>
-          <h1>Dhaka Winter Concert</h1>
+          <span className="booking-kicker">{eventDate}</span>
+          <h1>{eventDetails?.name ?? "Concert booking"}</h1>
           <p>Signed in as {user.name}</p>
         </div>
         <div className="top-actions">

@@ -153,3 +153,39 @@ test("refund tiers use integer poisha and the exact 72/24-hour boundaries", () =
   assert.equal(refundPerSeat(netPrice, starts, new Date(starts.getTime() - 24 * 3_600_000)), 5_001);
   assert.equal(refundPerSeat(netPrice, starts, new Date(starts.getTime() - 23 * 3_600_000)), 0);
 });
+
+test("TC-09: early bird ends exactly at Dhaka midnight", () => {
+  const x = [seat("C-1",2250),seat("C-2",2250),seat("G-1",1275),seat("G-2",1275),seat("G-3",1275)];
+  const price = price_booking(x,promotions,"STAGE15",new Date("2027-01-01T00:00:00+06:00"));
+  assert.equal(price.earlyBird,0);
+  assert.equal(price.subtotal,832500);
+  assert.equal(price.discount,66600);
+  assert.equal(price.discountName,"P2");
+  assert.equal(price.serviceFee,15000);
+  assert.equal(price.vat,39045);
+  assert.equal(price.payablePoisha,819900);
+});
+test("TC-10: six VIP seats choose the group discount", () => {
+  const y=Array.from({length:6},(_,i)=>seat(`A-${i+1}`,3500));
+  const price=price_booking(y,promotions,"STAGE15",new Date("2027-01-01T00:00:00+06:00"));
+  assert.equal(price.discount,168000);
+  assert.equal(price.vat,97350);
+  assert.equal(price.payablePoisha,2044400);
+});
+test("TC-13: exact partial refund at boundary and one second later", () => {
+  const x = [seat("C-1",2250),seat("C-2",2250),seat("G-1",1275),seat("G-2",1275),seat("G-3",1275)];
+  const price = price_booking(x,promotions,"STAGE15",beforeCutoffs);
+  const event = new Date("2027-01-15T19:00:00+06:00");
+  const refund=(at:string)=>["C-1","G-3"].map(id=>refundPerSeat(price.netPrices[id],event,new Date(at)));
+  assert.deepEqual(refund("2027-01-12T19:00:00+06:00"),[163605,92710]);
+  assert.deepEqual(refund("2027-01-12T19:00:01+06:00"),[90892,51506]);
+});
+
+test("pricing handles a fully discounted alternate venue without division by zero",()=>{
+  const free={...seat("X-1",100),earlyBirdRateBps:10000};
+  const result=price_booking([free],promotions,null,beforeCutoffs);
+  assert.equal(result.subtotal,0);
+  assert.equal(result.netPrices["X-1"],0);
+  assert.equal(result.serviceFee,4000);
+  assert.equal(result.payablePoisha,4200);
+});

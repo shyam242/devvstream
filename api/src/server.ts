@@ -10,8 +10,11 @@ import { clearSessionCookie, createSession, hashPassword, hashSessionToken, read
 import { FakePaymentEvent, verifyPaymentWebhookSignature } from "./fake-payment.js";
 import { seed } from "./seed.js";
 import { serverNow } from "./time.js";
-import { priceBooking, refundPerSeat, SeatInput } from "./pricing.js";
-import { loadEventPromotions } from "./pricing-config.js";
+import { priceBooking, refundPerSeat } from "./pricing.js";
+import { captureHoldPricing, getHoldPricing } from "./pricing-config.js";
+import { validateSelection } from "./seat-rules.js";
+import { lockEvent, expireHolds } from "./reservations.js";
+import { offerWaitlist } from "./waitlist.js";
 
 export const app = express();
 const webOrigin = process.env.WEB_ORIGIN || "http://localhost:3000";
@@ -27,7 +30,7 @@ app.use((req, res, next) => {
   if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
     const token = readSessionToken(req.headers.cookie);
     if (token) {
-      pool.query("SELECT csrf_token FROM auth_sessions WHERE token_hash=$1 AND expires_at>NOW()", [hashSessionToken(token)])
+      pool.query("SELECT csrf_token FROM auth_sessions WHERE token_hash=$1 AND expires_at>$2", [hashSessionToken(token),serverNow()])
         .then(result => {
           const csrfToken = result.rows[0]?.csrf_token;
           if (csrfToken && req.header("X-CSRF-Token") !== csrfToken) {
@@ -44,7 +47,8 @@ app.use((req, res, next) => {
 
 export const httpServer = createServer(app);
 const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
-const sockets = new Set<WebSocket>();
+type Subscription = { eventId: string; userId: string; role: string; tokenHash: string; expiresAt: number };
+const sockets = new Map<WebSocket, Subscription>();
 
 async function auth(req: Request, res: Response, next: NextFunction) {
   const token = readSessionToken(req.headers.cookie);
@@ -53,8 +57,8 @@ async function auth(req: Request, res: Response, next: NextFunction) {
     const result = await pool.query(`
       SELECT u.id,u.email,u.role,u.name,s.csrf_token
       FROM auth_sessions s JOIN users u ON u.id=s.user_id
-      WHERE s.token_hash=$1 AND s.expires_at>NOW()
-    `, [hashSessionToken(token)]);
+      WHERE s.token_hash=$1 AND s.expires_at>$2
+    `, [hashSessionToken(token),serverNow()]);
     if (!result.rows[0]) return res.status(401).json({ error: "Session expired; sign in again" });
     (req as any).user = {
       id: result.rows[0].id,
@@ -92,9 +96,13 @@ async function requireEventOrganizer(req: Request, res: Response) {
   }
 }
 
-function broadcast(event: object) {
+function broadcast(eventId: string, event: object, ownerId?: string) {
   const data = JSON.stringify(event);
-  for (const socket of sockets) if (socket.readyState === WebSocket.OPEN) socket.send(data);
+  for (const [socket, subscription] of sockets) {
+    if (subscription.expiresAt <= serverNow().getTime()) { socket.close(1008, "Session expired"); continue; }
+    if (socket.readyState === WebSocket.OPEN && subscription.eventId === eventId
+      && (!ownerId || subscription.userId === ownerId || subscription.role === "organizer")) socket.send(data);
+  }
 }
 
 async function startSeatChangeListener() {
@@ -119,7 +127,7 @@ async function startSeatChangeListener() {
         eventId: string;
         changes: { seatId: string; status: string }[];
       };
-      broadcast({ type: "seat_changed", ...change });
+      broadcast(change.eventId, { type: "seat_changed", ...change });
     } catch (error) {
       console.error("Could not broadcast PostgreSQL seat change:", error);
     }
@@ -133,27 +141,6 @@ function scheduleSeatChangeListenerRetry() {
       scheduleSeatChangeListenerRetry();
     });
   }, 1000);
-}
-
-async function expireHolds(client: any) {
-  const now = serverNow();
-  await client.query(`
-    UPDATE seats s SET status='AVAILABLE'
-    FROM hold_seats hs JOIN holds h ON h.id=hs.hold_id
-    WHERE hs.seat_id=s.id AND h.status='HELD' AND h.expires_at <= $1
-      AND NOT EXISTS (SELECT 1 FROM booking_seats bs JOIN bookings b ON b.id=bs.booking_id WHERE bs.seat_id=s.id AND b.status='PAID')
-  `, [now]);
-  await client.query("UPDATE holds SET status='EXPIRED' WHERE status='HELD' AND expires_at <= $1", [now]);
-  await client.query("DELETE FROM hold_seats WHERE hold_id IN (SELECT id FROM holds WHERE status='EXPIRED' AND expires_at <= $1)", [now]);
-}
-
-function isLonely(rows: {id:string;row_label:string;number:number;status:string}[], seatId: string) {
-  const seat = rows.find(s => s.id === seatId)!;
-  const peers = rows.filter(s => s.row_label === seat.row_label).sort((a,b) => a.number-b.number);
-  const pos = peers.findIndex(s => s.id === seatId);
-  const left = pos === 0 ? null : peers[pos-1];
-  const right = pos === peers.length-1 ? null : peers[pos+1];
-  return (left === null || left.status !== "AVAILABLE") && (right === null || right.status !== "AVAILABLE");
 }
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
@@ -231,7 +218,11 @@ app.post("/auth/login", async (req, res) => {
 app.post("/auth/logout", async (req, res) => {
   const token = readSessionToken(req.headers.cookie);
   try {
-    if (token) await pool.query("DELETE FROM auth_sessions WHERE token_hash=$1", [hashSessionToken(token)]);
+    if (token) {
+      const tokenHash = hashSessionToken(token);
+      await pool.query("DELETE FROM auth_sessions WHERE token_hash=$1", [tokenHash]);
+      for (const [socket, subscription] of sockets) if (subscription.tokenHash === tokenHash) socket.close(1008, "Signed out");
+    }
     res.setHeader("Set-Cookie", clearSessionCookie());
     res.status(204).end();
   } catch {
@@ -245,19 +236,23 @@ app.get("/auth/me", auth, (req, res) => {
 
 app.get("/events/:eventId/seats", auth, async (req, res) => {
   try {
+    if ((req as any).user.role === "organizer" && !(await requireEventOrganizer(req, res))) return;
+    const now = serverNow();
     const event = await pool.query(
       "SELECT max_seats_per_booking FROM events WHERE id=$1",
       [req.params.eventId]
     );
     if (!event.rowCount) return res.status(404).json({ error: "Event not found" });
     const result = await pool.query(`
-      SELECT s.id,s.row_label AS row,s.number,s.status,sec.id AS section_id,
-        sec.name AS section,sec.price_poisha
+      SELECT s.id,s.row_label AS row,s.number,
+        CASE WHEN s.status='HELD' AND (h.status IS DISTINCT FROM 'HELD' OR h.expires_at <= $2) THEN 'AVAILABLE' ELSE s.status END AS status,
+        sec.id AS section_id,sec.name AS section,sec.price_poisha
       FROM seats s JOIN sections sec ON sec.id=s.section_id
-      WHERE s.event_id=$1 ORDER BY s.row_label,s.number`, [req.params.eventId]);
+      LEFT JOIN hold_seats hs ON hs.seat_id=s.id LEFT JOIN holds h ON h.id=hs.hold_id
+      WHERE s.event_id=$1 ORDER BY s.row_label,s.number`, [req.params.eventId,now]);
     res.json({
       eventId: req.params.eventId,
-      serverTime: serverNow().toISOString(),
+      serverTime: now.toISOString(),
       maxSeats: event.rows[0].max_seats_per_booking,
       seats: result.rows
     });
@@ -282,6 +277,7 @@ app.get("/waitlist", auth, async (req, res) => {
 });
 
 app.post("/waitlist", auth, async (req, res) => {
+  if ((req as any).user.role !== "customer") return res.status(403).json({error:"Customer role required"});
   const eventId = typeof req.body.eventId === "string" ? req.body.eventId : "winter-concert";
   const sectionId = typeof req.body.sectionId === "string" ? req.body.sectionId : "";
   const seatCount = Number(req.body.seatCount);
@@ -332,20 +328,24 @@ app.post("/waitlist/:id/claim", auth, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const scope = (await client.query("SELECT event_id FROM waitlist_entries WHERE id=$1 AND user_id=$2", [req.params.id,(req as any).user.id])).rows[0];
+    if (!scope) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Waitlist entry not found" }); }
+    await lockEvent(client, scope.event_id);
+    await expireHolds(client, scope.event_id);
     const entry = (await client.query(
       "SELECT * FROM waitlist_entries WHERE id=$1 AND user_id=$2 FOR UPDATE",
       [req.params.id, (req as any).user.id]
     )).rows[0];
     if (!entry) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Waitlist entry not found" }); }
-    if (entry.status !== "OFFERED" || new Date(entry.offer_expires_at).getTime() <= Date.now()) {
+    if (entry.status !== "OFFERED" || new Date(entry.offer_expires_at).getTime() <= serverNow().getTime()) {
       await client.query("ROLLBACK");
       return res.status(410).json({ error: "This seat offer has expired" });
     }
     const hold = (await client.query(
-      "SELECT * FROM holds WHERE id=$1 AND user_id=$2 AND status='HELD' AND expires_at>NOW() FOR UPDATE",
-      [entry.hold_id, (req as any).user.id]
+      "SELECT * FROM holds WHERE id=$1 AND user_id=$2 AND status='HELD' AND expires_at>$3 FOR UPDATE",
+      [entry.hold_id, (req as any).user.id, serverNow()]
     )).rows[0];
-    if (!hold) { await client.query("ROLLBACK"); return res.status(410).json({ error: "This seat offer has expired" }); }
+    if (!hold) { await client.query("COMMIT"); return res.status(410).json({ error: "This seat offer has expired" }); }
     const seats = await client.query(
       "SELECT seat_id FROM hold_seats WHERE hold_id=$1 ORDER BY seat_id",
       [hold.id]
@@ -365,6 +365,10 @@ app.delete("/waitlist/:id", auth, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const scope = (await client.query("SELECT event_id FROM waitlist_entries WHERE id=$1 AND user_id=$2", [req.params.id,(req as any).user.id])).rows[0];
+    if (!scope) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Waitlist entry not found" }); }
+    await lockEvent(client, scope.event_id);
+    await expireHolds(client, scope.event_id);
     const entry = (await client.query(
       "SELECT * FROM waitlist_entries WHERE id=$1 AND user_id=$2 FOR UPDATE",
       [req.params.id, (req as any).user.id]
@@ -419,43 +423,39 @@ app.patch("/notifications/:id/read", auth, async (req, res) => {
 });
 
 app.post("/holds", auth, async (req: Request, res: Response) => {
-  const eventId = req.body.eventId || "winter-concert";
+  if ((req as any).user.role !== "customer") return res.status(403).json({error:"Customer role required"});
+  const eventId = typeof req.body.eventId === "string" ? req.body.eventId : "winter-concert";
   const requestedSeats = req.body.seats;
   if (!Array.isArray(requestedSeats) || requestedSeats.some((id: unknown) => typeof id !== "string")) {
     return res.status(400).json({ error: "seats must be an array of seat IDs" });
   }
   const seatIds: string[] = [...new Set(requestedSeats as string[])].sort();
   const key = req.header("Idempotency-Key");
-  if (!key) return res.status(400).json({ violations:[{ruleId:"IDEMPOTENCY_REQUIRED",seats:[],message:"Idempotency-Key is required"}] });
-  if (seatIds.length === 0) return res.status(422).json({violations:[{ruleId:"MAX_SEATS",seats:seatIds,message:"Select at least one seat"}]});
+  if (!key || key.length > 200) return res.status(400).json({ violations:[{ruleId:"IDEMPOTENCY_REQUIRED",seats:[],message:"Idempotency-Key is required"}] });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [eventId]);
-    await expireHolds(client);
+    await lockEvent(client, eventId);
+    const now = serverNow();
+    await expireHolds(client, eventId, now);
+    await offerWaitlist(client, eventId, now);
     const event = await client.query("SELECT max_seats_per_booking FROM events WHERE id=$1", [eventId]);
     if (!event.rowCount) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Event not found" });
     }
     const maxSeats = Number(event.rows[0].max_seats_per_booking);
-    if (seatIds.length > maxSeats) {
-      await client.query("ROLLBACK");
-      return res.status(422).json({
-        violations: [{
-          ruleId: "MAX_SEATS",
-          seats: seatIds,
-          message: `A booking has at most ${maxSeats} seats`
-        }]
-      });
-    }
     const existing = await client.query("SELECT * FROM holds WHERE event_id=$1 AND user_id=$2 AND idempotency_key=$3", [eventId,(req as any).user.id,key]);
     if (existing.rows[0]) {
-      const hs = await client.query("SELECT seat_id FROM hold_seats WHERE hold_id=$1 ORDER BY seat_id",[existing.rows[0].id]);
+      const prior = existing.rows[0];
+      if (JSON.stringify(prior.requested_seat_ids) !== JSON.stringify(seatIds)) {
+        await client.query("COMMIT");
+        return res.status(409).json({ violations:[{ ruleId:"IDEMPOTENCY_CONFLICT", seats:seatIds, message:"This key was already used for another selection" }] });
+      }
       await client.query("COMMIT");
-      return res.status(200).json({ holdId:existing.rows[0].id, expiresAt:existing.rows[0].expires_at, seats:hs.rows.map(r=>r.seat_id) });
+      return res.status(200).json({ holdId:prior.id, expiresAt:prior.expires_at, seats:prior.requested_seat_ids });
     }
-    const rateNow = serverNow();
+    const rateNow = now;
     const rateLimit = await client.query(`
       INSERT INTO hold_rate_limits(user_id,window_started_at,request_count)
       VALUES($1,$2,1)
@@ -480,32 +480,19 @@ app.post("/holds", auth, async (req: Request, res: Response) => {
         retryAfterSeconds
       });
     }
-    const seats = await client.query(`
-      SELECT s.id,s.row_label,s.number,s.status
-      FROM seats s JOIN sections sec ON sec.id=s.section_id
-      WHERE s.event_id=$1 AND s.id=ANY($2::text[])`, [eventId,seatIds]);
-    if (seats.rows.length !== seatIds.length) return res.status(409).json({violations:[{ruleId:"SEAT_TAKEN",seats:seatIds,message:"One or more seats are no longer available"}]}), await client.query("ROLLBACK");
-    const taken = seats.rows.filter((s:any) => s.status !== "AVAILABLE").map((s:any)=>s.id);
-    if (taken.length) return res.status(409).json({violations:[{ruleId:"SEAT_TAKEN",seats:taken,message:"These seats are already held or sold"}]}), await client.query("ROLLBACK");
-
-    const all = await client.query("SELECT id,row_label,number,status FROM seats WHERE event_id=$1",[eventId]);
-    const baseTaken = all.rows.map((r:any)=>({...r,status:r.status==="AVAILABLE"?"AVAILABLE":r.status}));
-    const baseLonely = new Set(baseTaken.filter((r:any)=>r.status==="AVAILABLE" && isLonely(baseTaken,r.id)).map((r:any)=>r.id));
-    const violations: any[]=[];
-    const proposed = all.rows.map((r:any)=>({...r,status:seatIds.includes(r.id)? "HELD":r.status}));
-    const newLonely = proposed.filter((r:any) =>
-      r.status === "AVAILABLE" && !baseLonely.has(r.id) && isLonely(proposed,r.id));
-    if (newLonely.length) violations.push({
-      ruleId:"LONELY_SEAT",
-      seats:newLonely.map((r:any)=>r.id),
-      message:`This selection would leave new lonely seat(s): ${newLonely.map((r:any)=>r.id).join(", ")}`
-    });
-    if (violations.length) return res.status(422).json({violations}), await client.query("ROLLBACK");
+    const all = await client.query("SELECT id,row_label,number,status FROM seats WHERE event_id=$1 ORDER BY row_label,number", [eventId]);
+    const violations = validateSelection(all.rows, seatIds, maxSeats);
+    if (violations.length) {
+      // Keep the rate-limit increment and any legitimate expiry work on rejected attempts.
+      await client.query("COMMIT");
+      return res.status(violations.some(v => v.ruleId === "SEAT_TAKEN") ? 409 : 422).json({ violations });
+    }
 
     const holdId=randomUUID();
-    const heldAt = serverNow();
+    const snapshot = await captureHoldPricing(client, eventId, seatIds);
+    const heldAt = now;
     const expires=new Date(heldAt.getTime()+8*60*1000);
-    await client.query("INSERT INTO holds(id,event_id,user_id,idempotency_key,created_at,expires_at,status) VALUES($1,$2,$3,$4,$5,$6,'HELD')",[holdId,eventId,(req as any).user.id,key,heldAt,expires]);
+    await client.query("INSERT INTO holds(id,event_id,user_id,idempotency_key,created_at,expires_at,status,requested_seat_ids,pricing_snapshot) VALUES($1,$2,$3,$4,$5,$6,'HELD',$7,$8::jsonb)",[holdId,eventId,(req as any).user.id,key,heldAt,expires,seatIds,JSON.stringify(snapshot)]);
     for (const id of seatIds) await client.query("INSERT INTO hold_seats(hold_id,seat_id) VALUES($1,$2)",[holdId,id]);
     await client.query("UPDATE seats SET status='HELD' WHERE id=ANY($1::text[])",[seatIds]);
     await client.query("COMMIT");
@@ -522,9 +509,9 @@ app.get("/holds", auth, async (req, res) => {
       SELECT h.id AS "holdId",h.event_id AS "eventId",h.expires_at AS "expiresAt",
         array_agg(hs.seat_id ORDER BY hs.seat_id) AS seats
       FROM holds h JOIN hold_seats hs ON hs.hold_id=h.id
-      WHERE h.user_id=$1 AND h.status='HELD' AND h.expires_at>NOW()
+      WHERE h.user_id=$1 AND h.status='HELD' AND h.expires_at>$2
       GROUP BY h.id ORDER BY h.expires_at
-    `, [(req as any).user.id]);
+    `, [(req as any).user.id, serverNow()]);
     res.json({ serverTime: serverNow().toISOString(), holds: result.rows });
   } catch {
     res.status(500).json({ error: "Could not load active seat holds" });
@@ -545,41 +532,26 @@ app.post("/holds/:holdId/price", auth, async (req, res) => {
   try {
     await client.query("BEGIN");
     inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext('winter-concert'))");
-    await expireHolds(client);
+    const scope = (await client.query("SELECT event_id FROM holds WHERE id=$1 AND user_id=$2", [req.params.holdId, (req as any).user.id])).rows[0];
+    if (!scope) { await client.query("ROLLBACK"); inTransaction=false; return res.status(410).json({error:"Hold expired or unavailable"}); }
+    await lockEvent(client, scope.event_id);
+    await expireHolds(client, scope.event_id);
     const hold = (await client.query(
       "SELECT * FROM holds WHERE id=$1 AND user_id=$2 AND status='HELD' FOR UPDATE",
       [req.params.holdId, (req as any).user.id]
     )).rows[0];
     if (!hold) {
-      await client.query("ROLLBACK");
+      await client.query("COMMIT");
       inTransaction = false;
       return res.status(410).json({ error: "Hold expired or no longer belongs to this account" });
     }
-    const seatRows = (await client.query(`
-      SELECT s.id,s.row_label AS row,s.number,sec.name AS section,
-        sec.price_poisha AS "pricePoisha",sec.early_bird_rate_bps AS "earlyBirdRateBps"
-      FROM hold_seats hs
-      JOIN seats s ON s.id=hs.seat_id
-      JOIN sections sec ON sec.id=s.section_id
-      WHERE hs.hold_id=$1
-      ORDER BY s.row_label,s.number
-    `, [hold.id])).rows as (Omit<SeatInput, "pricePoisha"> & { pricePoisha: number | string })[];
-    if (!seatRows.length) {
-      await client.query("ROLLBACK");
+    const snapshot = await getHoldPricing(client,hold);
+    if (!snapshot.seats.length) {
+      await client.query("COMMIT");
       inTransaction = false;
-      return res.status(410).json({ error: "Hold has no active seats" });
+      return res.status(410).json({error:"Hold has no active seats"});
     }
-    const price = priceBooking(
-      seatRows.map(seat => ({
-        ...seat,
-        pricePoisha: Number(seat.pricePoisha),
-        earlyBirdRateBps: Number(seat.earlyBirdRateBps)
-      })),
-      await loadEventPromotions(client, hold.event_id),
-      coupon || null,
-      new Date(hold.created_at)
-    );
+    const price = priceBooking(snapshot.seats,snapshot.promotions,coupon || null,new Date(hold.created_at));
     await client.query("COMMIT");
     inTransaction = false;
     res.json({
@@ -797,13 +769,15 @@ app.post("/bookings", auth, async (req, res) => {
   try {
     await client.query("BEGIN");
     inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext('winter-concert'))");
-    await expireHolds(client);
+    const scope = (await client.query("SELECT event_id FROM holds WHERE id=$1 AND user_id=$2", [holdId, (req as any).user.id])).rows[0];
+    if (!scope) { await client.query("ROLLBACK"); inTransaction=false; return res.status(410).json({error:"Hold expired or unavailable"}); }
+    await lockEvent(client, scope.event_id);
+    await expireHolds(client, scope.event_id);
     const hold = (await client.query(
       "SELECT * FROM holds WHERE id=$1 AND user_id=$2 AND status='HELD' FOR UPDATE",
       [holdId,(req as any).user.id]
     )).rows[0];
-    if (!hold) { await client.query("ROLLBACK"); return res.status(410).json({error:"Hold expired"}); }
+    if (!hold) { await client.query("COMMIT"); inTransaction=false; return res.status(410).json({error:"Hold expired"}); }
     const current = (await client.query("SELECT * FROM bookings WHERE hold_id=$1 AND status='PENDING' ORDER BY created_at DESC LIMIT 1",[holdId])).rows[0];
     if (current) {
       await client.query("COMMIT");
@@ -813,31 +787,19 @@ app.post("/bookings", auth, async (req, res) => {
         paymentUrl: `${webOrigin}/fake-checkout?bookingId=${encodeURIComponent(current.id)}`
       });
     }
-    const seatRows = (await client.query(`
-      SELECT s.id,s.row_label AS row,s.number,sec.name AS section,
-        sec.price_poisha AS "pricePoisha",sec.early_bird_rate_bps AS "earlyBirdRateBps"
-      FROM hold_seats h JOIN seats s ON s.id=h.seat_id JOIN sections sec ON sec.id=s.section_id
-      WHERE h.hold_id=$1 ORDER BY s.row_label,s.number`,[holdId])).rows as
-      (Omit<SeatInput, "pricePoisha" | "earlyBirdRateBps"> & {
-        pricePoisha: number | string;
-        earlyBirdRateBps: number | string;
-      })[];
-    const hs: SeatInput[] = seatRows.map(seat => ({
-      ...seat,
-      pricePoisha: Number(seat.pricePoisha),
-      earlyBirdRateBps: Number(seat.earlyBirdRateBps)
-    }));
-    if (!hs.length) { await client.query("ROLLBACK"); return res.status(410).json({error:"Hold expired"}); }
+    const snapshot = await getHoldPricing(client,hold);
+    const hs = snapshot.seats;
+    if (!hs.length) { await client.query("COMMIT"); inTransaction=false; return res.status(410).json({error:"Hold expired"}); }
     const priceAt = new Date(hold.created_at);
-    const price = priceBooking(hs, await loadEventPromotions(client, hold.event_id), coupon, priceAt);
+    const price = priceBooking(hs,snapshot.promotions,coupon,priceAt);
     bookingId = randomUUID();
     amountBdt = price.payablePoisha / 100;
     const paymentRef=`PAY-${bookingId.slice(0,8).toUpperCase()}`;
     await client.query(`INSERT INTO bookings(id,event_id,user_id,hold_id,status,payment_ref,payable_poisha,gross_poisha,early_bird_poisha,
-      subtotal_poisha,discount_poisha,discount_name,service_fee_poisha,vat_poisha,held_at,expires_at)
-      VALUES($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      subtotal_poisha,discount_poisha,discount_name,service_fee_poisha,vat_poisha,held_at,expires_at,created_at)
+      VALUES($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [bookingId,hold.event_id,(req as any).user.id,holdId,paymentRef,price.payablePoisha,price.gross,price.earlyBird,
-       price.subtotal,price.discount,price.discountName,price.serviceFee,price.vat,priceAt,hold.expires_at]);
+       price.subtotal,price.discount,price.discountName,price.serviceFee,price.vat,priceAt,hold.expires_at,serverNow()]);
     for (const seat of hs) await client.query(
       "INSERT INTO booking_seats(booking_id,seat_id,net_price_poisha) VALUES($1,$2,$3)",
       [bookingId,seat.id,price.netPrices[seat.id]]);
@@ -885,6 +847,7 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
   );
 
   let receiptId: string;
+  let receiptWriter: Pick<import("pg").PoolClient,"query"> = pool;
   try {
     const receipt = await pool.query(`
       INSERT INTO payment_webhook_receipts(
@@ -899,7 +862,7 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
   }
   const markReceipt = async (result: string) => {
     try {
-      await pool.query(
+      await receiptWriter.query(
         "UPDATE payment_webhook_receipts SET result=$2 WHERE id=$1",
         [receiptId, result]
       );
@@ -929,6 +892,7 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
   let client: import("pg").PoolClient;
   try {
     client = await pool.connect();
+    receiptWriter = client;
   } catch (error) {
     console.error("Could not connect to process payment webhook:", error);
     return res.status(500).json({ error: "Could not process payment webhook" });
@@ -940,8 +904,11 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
   try {
     await client.query("BEGIN");
     inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext('winter-concert'))");
-    await expireHolds(client);
+    const scope = (await client.query("SELECT event_id FROM bookings WHERE payment_ref=$1", [event.payment_ref])).rows[0];
+    if (scope) {
+      await lockEvent(client, scope.event_id);
+      await expireHolds(client, scope.event_id);
+    }
     const booking = (await client.query(
       "SELECT * FROM bookings WHERE payment_ref=$1 FOR UPDATE",
       [event.payment_ref]
@@ -997,7 +964,7 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
       if (!await markReceipt(result)) {
         return res.status(500).json({ error: "Could not record webhook processing result" });
       }
-      broadcast({ type: "booking_changed", paymentRef: booking.payment_ref, status: finalStatus });
+      broadcast(booking.event_id, { type: "booking_changed", bookingId: booking.id, status: finalStatus }, booking.user_id);
       return res.status(200).json({ received: true, status: finalStatus, error });
     }
 
@@ -1076,7 +1043,7 @@ app.post("/webhooks/payment", async (req: Request, res: Response) => {
       return res.status(500).json({ error: "Could not record webhook processing result" });
     }
     if (finalStatus) {
-      broadcast({ type: "booking_changed", paymentRef: booking.payment_ref, status: finalStatus });
+      broadcast(booking.event_id, { type: "booking_changed", bookingId: booking.id, status: finalStatus }, booking.user_id);
     }
     res.status(200).json({ received: true, status: finalStatus });
   } catch (error) {
@@ -1100,12 +1067,14 @@ app.post("/bookings/:id/cancel", auth, async (req,res)=>{
   try {
     await client.query("BEGIN");
     inTransaction=true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext('winter-concert'))");
+    const scope = (await client.query("SELECT event_id FROM bookings WHERE id=$1 AND user_id=$2",[req.params.id,(req as any).user.id])).rows[0];
+    if (!scope) {await client.query("ROLLBACK");inTransaction=false;return res.status(404).json({error:"Booking not found"});}
+    await lockEvent(client, scope.event_id);
     const booking=(await client.query("SELECT * FROM bookings WHERE id=$1 AND user_id=$2 FOR UPDATE",[req.params.id,(req as any).user.id])).rows[0];
     if (!booking) {await client.query("ROLLBACK");inTransaction=false;return res.status(404).json({error:"Booking not found"});}
     if (booking.status!=="PAID") {await client.query("ROLLBACK");inTransaction=false;return res.status(409).json({error:"Booking is not paid"});}
     const seatIds=req.body.seats;
-    if (!Array.isArray(seatIds) || seatIds.length === 0 || seatIds.length > 6 || seatIds.some((id: unknown) => typeof id !== "string")) {
+    if (!Array.isArray(seatIds) || seatIds.length === 0 || seatIds.some((id: unknown) => typeof id !== "string")) {
       await client.query("ROLLBACK");inTransaction=false;
       return res.status(400).json({error:"Choose one or more booking seats to cancel"});
     }
@@ -1126,8 +1095,8 @@ app.post("/bookings/:id/cancel", auth, async (req,res)=>{
     }
     if (refund > 0) {
       await client.query(
-        "INSERT INTO fake_refunds(id,booking_id,amount_poisha,seats) VALUES($1,$2,$3,$4)",
-        [randomUUID(), booking.id, refund, uniqueSeatIds]
+        "INSERT INTO fake_refunds(id,booking_id,amount_poisha,seats,created_at) VALUES($1,$2,$3,$4,$5)",
+        [randomUUID(), booking.id, refund, uniqueSeatIds, cancelledAt]
       );
     }
     const remaining=(await client.query("SELECT count(*)::int AS n FROM booking_seats WHERE booking_id=$1 AND cancelled_at IS NULL",[booking.id])).rows[0].n;
@@ -1135,7 +1104,7 @@ app.post("/bookings/:id/cancel", auth, async (req,res)=>{
     if (remaining===0 && booking.hold_id) await client.query("UPDATE holds SET status='CANCELLED' WHERE id=$1",[booking.hold_id]);
     await client.query("COMMIT");
     inTransaction=false;
-    broadcast({ type: "booking_changed", bookingId: booking.id, status: remaining === 0 ? "CANCELLED" : "PAID" });
+    broadcast(booking.event_id, { type: "booking_changed", bookingId: booking.id, status: remaining === 0 ? "CANCELLED" : "PAID" }, booking.user_id);
     res.json({refundPoisha:refund});
   } catch(error){
     if(inTransaction) await client.query("ROLLBACK");
@@ -1293,66 +1262,8 @@ app.patch("/organizer/events/:eventId/seats/:seatId/status", auth, async (req, r
   try {
     await client.query("BEGIN");
     inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [req.params.eventId]);
-    await expireHolds(client);
-    const seat = (await client.query(
-      "SELECT id,status FROM seats WHERE id=$1 AND event_id=$2 FOR UPDATE",
-      [req.params.seatId, req.params.eventId]
-    )).rows[0];
-    if (!seat) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return res.status(404).json({ error: "Seat not found" });
-    }
-    if (seat.status === "HELD") {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return res.status(409).json({ error: "A seat with an active hold cannot be changed" });
-    }
-    const activeBooking = await client.query(`
-      SELECT 1 FROM booking_seats bs JOIN bookings b ON b.id=bs.booking_id
-      WHERE bs.seat_id=$1 AND bs.cancelled_at IS NULL
-        AND b.status IN ('PENDING','PAID','REFUND_DUE')
-      LIMIT 1
-    `, [seat.id]);
-    if (activeBooking.rowCount) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return res.status(409).json({ error: "A seat belonging to an active booking cannot be changed" });
-    }
-    if (seat.status !== status) {
-      await client.query("UPDATE seats SET status=$2 WHERE id=$1", [seat.id, status]);
-      await client.query(`
-        INSERT INTO organizer_seat_changes(id,event_id,seat_id,organizer_id,from_status,to_status)
-        VALUES($1,$2,$3,$4,$5,$6)
-      `, [randomUUID(), req.params.eventId, seat.id, (req as any).user.id, seat.status, status]);
-    }
-    await client.query("COMMIT");
-    inTransaction = false;
-    res.json({ seatId: seat.id, status });
-  } catch (error) {
-    if (inTransaction) await client.query("ROLLBACK");
-    console.error("Could not update organizer seat status:", error);
-    res.status(500).json({ error: "Could not update seat status" });
-  } finally {
-    client.release();
-  }
-});
-
-app.patch("/organizer/events/:eventId/seats/:seatId/status", auth, async (req, res) => {
-  if (!(await requireEventOrganizer(req, res))) return;
-  const status = req.body.status;
-  if (status !== "AVAILABLE" && status !== "SOLD") {
-    return res.status(400).json({ error: "Seat status must be AVAILABLE or SOLD" });
-  }
-
-  const client = await pool.connect();
-  let inTransaction = false;
-  try {
-    await client.query("BEGIN");
-    inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [req.params.eventId]);
-    await expireHolds(client);
+    await lockEvent(client, String(req.params.eventId));
+    await expireHolds(client, String(req.params.eventId));
     const seat = (await client.query(
       "SELECT id,status FROM seats WHERE id=$1 AND event_id=$2 FOR UPDATE",
       [req.params.seatId, req.params.eventId]
@@ -1405,7 +1316,7 @@ app.patch("/organizer/events/:eventId/bookings/:bookingId/refund/complete", auth
     await client.query("BEGIN");
     inTransaction = true;
     const booking = (await client.query(
-      "SELECT id,status,payable_poisha FROM bookings WHERE id=$1 AND event_id=$2 FOR UPDATE",
+      "SELECT id,status,payable_poisha,user_id FROM bookings WHERE id=$1 AND event_id=$2 FOR UPDATE",
       [req.params.bookingId, req.params.eventId]
     )).rows[0];
     if (!booking) {
@@ -1423,13 +1334,13 @@ app.patch("/organizer/events/:eventId/bookings/:bookingId/refund/complete", auth
       [booking.id]
     );
     await client.query(
-      "INSERT INTO fake_refunds(id,booking_id,amount_poisha,seats) VALUES($1,$2,$3,$4)",
-      [randomUUID(), booking.id, booking.payable_poisha, seats.rows.map((seat: { seat_id: string }) => seat.seat_id)]
+      "INSERT INTO fake_refunds(id,booking_id,amount_poisha,seats,created_at) VALUES($1,$2,$3,$4,$5)",
+      [randomUUID(), booking.id, booking.payable_poisha, seats.rows.map((seat: { seat_id: string }) => seat.seat_id), serverNow()]
     );
     await client.query("UPDATE bookings SET status='REFUND_MARKED' WHERE id=$1", [booking.id]);
     await client.query("COMMIT");
     inTransaction = false;
-    broadcast({ type: "booking_changed", bookingId: booking.id, status: "REFUND_MARKED" });
+    broadcast(String(req.params.eventId), { type: "booking_changed", bookingId: booking.id, status: "REFUND_MARKED" }, booking.user_id);
     res.json({ bookingId: booking.id, status: "REFUND_MARKED", refundPoisha: Number(booking.payable_poisha) });
   } catch (error) {
     if (inTransaction) await client.query("ROLLBACK");
@@ -1440,18 +1351,24 @@ app.patch("/organizer/events/:eventId/bookings/:bookingId/refund/complete", auth
   }
 });
 
-wss.on("connection",(socket,req)=>{
+wss.on("connection", (socket,req) => {
   const token = readSessionToken(req.headers.cookie);
-  if (!token) { socket.close(1008,"Authentication required"); return; }
-  pool.query(
-    "SELECT 1 FROM auth_sessions WHERE token_hash=$1 AND expires_at>NOW()",
-    [hashSessionToken(token)]
-  ).then(result=>{
-    if (!result.rows[0]) socket.close(1008,"Session expired");
-    else {
-      sockets.add(socket);
-      socket.send(JSON.stringify({ type: "resync" }));
-    }
+  const origin = req.headers.origin;
+  if (!token || (origin && origin !== webOrigin)) { socket.close(1008,"Authentication required"); return; }
+  const eventId = new URL(req.url || "/ws", "http://localhost").searchParams.get("eventId") || "winter-concert";
+  const tokenHash = hashSessionToken(token);
+  pool.query(`
+    SELECT u.id,u.role,s.expires_at
+    FROM auth_sessions s JOIN users u ON u.id=s.user_id
+    JOIN events e ON e.id=$3
+    WHERE s.token_hash=$1 AND s.expires_at>$2
+      AND (u.role='customer' OR e.organizer_id=u.id)
+  `, [tokenHash,serverNow(),eventId]).then(result => {
+    const session = result.rows[0];
+    if (!session) { socket.close(1008,"Event access denied or session expired"); return; }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    sockets.set(socket,{eventId,userId:session.id,role:session.role,tokenHash,expiresAt:new Date(session.expires_at).getTime()});
+    socket.send(JSON.stringify({ type:"resync" }));
   }).catch(()=>socket.close(1011,"Authentication failed"));
   socket.on("close",()=>sockets.delete(socket));
 });

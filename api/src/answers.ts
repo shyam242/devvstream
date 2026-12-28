@@ -1,5 +1,6 @@
 import { priceBooking, refundPerSeat, SeatInput } from "./pricing.js";
 import crypto from "crypto";
+import { validateSelection } from "./seat-rules.js";
 
 const promotions = [
   {
@@ -34,20 +35,30 @@ const specs: [string,string,[string,number,number][],string|null][]=[
  ["B6","2027-01-10T06:30:00Z",["A-3","A-4","A-5","A-6","A-7","A-8"].map((id,i)=>[id,3500,i+3] as [string,number,number]),null],
 ];
 
-let totalPoisha=0;
+const results = specs.map(([id,atText,seatList,coupon]) => ({
+ id, at: new Date(atText), seats: seats(seatList),
+ price: priceBooking(seats(seatList),promotions,coupon,new Date(atText))
+}));
 console.log("Q1:");
-for(const [id,atText,seatList,coupon] of specs){
- const p=priceBooking(seats(seatList),promotions,coupon,new Date(atText));
- totalPoisha+=p.payablePoisha; console.log(`${id}: ${p.payablePoisha/100} BDT`);
-}
-console.log(`total: ${totalPoisha/100} BDT`);
+for (const booking of results) console.log(`${booking.id}: ${booking.price.payablePoisha/100} BDT`);
+console.log(`total: ${results.reduce((sum,b)=>sum+b.price.payablePoisha,0)/100} BDT`);
 
-console.log("\nQ2 (Asia/Dhaka):");
-for(const [id,atText] of specs) {
- const dhaka=new Date(atText).toLocaleString("en-CA",{timeZone:"Asia/Dhaka",year:"numeric",month:"2-digit",day:"2-digit"});
- console.log(`${id}: ${dhaka}`);
+const businessDay = (date: Date) => new Intl.DateTimeFormat("en-CA", {
+ timeZone:"Asia/Dhaka",year:"numeric",month:"2-digit",day:"2-digit"
+}).format(date);
+const daily = new Map<string,{bookings:string[];poisha:number}>();
+const mismatches:string[]=[];
+for (const booking of results) {
+ const day=businessDay(booking.at);
+ const bucket=daily.get(day) ?? {bookings:[],poisha:0};
+ bucket.bookings.push(booking.id);
+ bucket.poisha+=booking.price.payablePoisha;
+ daily.set(day,bucket);
+ if (day!==booking.at.toISOString().slice(0,10)) mismatches.push(booking.id);
 }
-console.log("UTC-date mismatches: B2 (UTC 2026-12-30; Dhaka 2026-12-31) and B4 (UTC 2026-12-31; Dhaka 2027-01-01)");
+console.log("\nQ2 (Asia/Dhaka revenue):");
+for (const [day,bucket] of daily) console.log(`${day}: ${bucket.bookings.join(", ")} — ${bucket.poisha/100} BDT`);
+console.log(`UTC-date mismatches: ${mismatches.join(", ")}`);
 
 const b5=specs[4];
 const bp=priceBooking(seats(b5[2]),promotions,b5[3],new Date(b5[1]));
@@ -60,8 +71,37 @@ const cancel=new Date("2027-01-12T13:00:01Z");
 const refund=refundPerSeat(b2.netPrices["C-3"],event,cancel)+refundPerSeat(b2.netPrices["C-4"],event,cancel);
 console.log(`\nQ4: ${refund/100} BDT; 50% tier (71h59m59s to event)`);
 
-console.log("\nQ5: VIP 8/20=40.00%; GOLD 5/48=10.42%; SILVER 6/90=6.67% after Q4.");
-console.log("\nQ6: 4 sold seats is the minimum to make every remaining single-seat request create a new lonely seat. Arrangement: sell C-1, C-4, C-7, C-10, leaving four adjacent pairs. With only 3 sold seats there are at most 4 free runs, so 9 free seats force a run of at least 3; an end seat in that run can be booked without creating a singleton.");
+console.log("\nQ5:");
+const capacity = { VIP: 20, GOLD: 48, SILVER: 90 };
+const sold = { VIP: 0, GOLD: 0, SILVER: 0 };
+for (const booking of results) for (const seat of booking.seats) {
+ if (booking.id==="B2" && ["C-3","C-4"].includes(seat.id)) continue;
+ sold[seat.section as keyof typeof sold]++;
+}
+for (const section of Object.keys(capacity) as (keyof typeof capacity)[])
+ console.log(`${section}: ${sold[section]}/${capacity[section]} = ${(100*sold[section]/capacity[section]).toFixed(2)}%`);
+
+console.log("\nQ6:");
+const row = Array.from({length:12},(_,i)=>({id:`C-${i+1}`,row_label:"C",number:i+1,status:"AVAILABLE"}));
+const seen = new Set<number>([0]);
+let pending=[0];
+let solution: number|undefined;
+while (pending.length && solution===undefined) {
+ const next:number[]=[];
+ for (const mask of pending) {
+  const map=row.map((seat,i)=>({...seat,status:mask&(1<<i)?"SOLD":"AVAILABLE"}));
+  const legal=map.filter(seat=>seat.status==="AVAILABLE" && !validateSelection(map,[seat.id],1).length);
+  if (!legal.length) { solution=mask; break; }
+  for (const seat of legal) {
+   const candidate=mask|(1<<(seat.number-1));
+   if (!seen.has(candidate)) { seen.add(candidate); next.push(candidate); }
+  }
+ }
+ pending=next;
+}
+if (solution===undefined) throw new Error("No trapped seating arrangement found");
+const blockers=row.filter((_,i)=>solution!&(1<<i)).map(seat=>seat.id);
+console.log(`Minimum sold: ${blockers.length}. Arrangement: ${blockers.join(", ")}. Verified by breadth-first exploration of legal single-seat purchases.`);
 
 const timestamp="1798700300";
 const raw='{"event_id":"evt_1002","type":"payment.failed","payment_ref":"PAY-1002","amount":4060}';

@@ -98,7 +98,7 @@ export default function FakeCheckoutPage() {
   useEffect(() => {
     if (!bookingId) return;
     void refresh();
-    if (checkout && ["FAILED", "REFUND_DUE", "REFUND_MARKED", "CANCELLED"].includes(checkout.status)) {
+    if (checkout && ["REFUND_MARKED", "CANCELLED"].includes(checkout.status)) {
       return;
     }
     if (checkout?.status === "PAID" && checkout.ticketReady) return;
@@ -132,7 +132,11 @@ export default function FakeCheckoutPage() {
   }
 
   const canChoose = checkout?.status === "PENDING" && !checkout.paymentAction;
-  const paymentMessage = checkout?.status === "PAID"
+  const paymentMessage = checkout?.status === "REFUND_MARKED"
+    ? "The organizer has marked your simulated refund complete."
+    : checkout?.status === "CANCELLED"
+      ? "This booking has been cancelled."
+      : checkout?.status === "PAID"
     ? "Payment confirmed by webhook. Your seats are booked."
     : checkout?.status === "REFUND_DUE"
       ? "Payment succeeded, but the seats were no longer available. A refund is due; contact the organizer."

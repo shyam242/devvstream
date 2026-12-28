@@ -11,7 +11,7 @@
     "worker": "node dist/worker.js",
     "benchmark": "node dist/benchmark.js",
     "seed-large": "node dist/seed-large-cli.js",
-    "test": "tsx --test test/pricing.test.ts test/auth-payment.test.ts test/fake-payment.test.ts test/postgres.test.ts",
+    "test": "tsx --test test/pricing.test.ts test/auth-payment.test.ts test/fake-payment.test.ts test/postgres.test.ts test/seat-rules.test.ts",
     "answers": "tsx src/answers.ts"
   },
   "dependencies": {

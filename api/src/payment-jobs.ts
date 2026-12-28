@@ -114,7 +114,7 @@ export async function processTicketOutbox() {
       WHERE o.completed_at IS NULL
       ORDER BY o.created_at,o.booking_id
       LIMIT 25
-      FOR UPDATE OF o SKIP LOCKED
+      FOR UPDATE OF o,b SKIP LOCKED
     `);
     for (const item of pending.rows) {
       if (item.status !== "PAID" && item.status !== "CANCELLED") {

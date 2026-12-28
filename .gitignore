@@ -5,3 +5,5 @@ web/.next/
 .env
 **/.env
 npm-debug.log*
+
+**/*.tsbuildinfo

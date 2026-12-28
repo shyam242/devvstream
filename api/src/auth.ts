@@ -1,5 +1,6 @@
 import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { pool } from "./db.js";
+import { serverNow } from "./time.js";
 
 const SESSION_COOKIE = "concert_session";
 const SESSION_LIFETIME_SECONDS = 60 * 60 * 12;
@@ -42,8 +43,8 @@ export async function createSession(userId: string) {
   const csrfToken = randomBytes(24).toString("base64url");
   const tokenHash = hashSessionToken(token);
   await pool.query(
-    "INSERT INTO auth_sessions(token_hash,csrf_token,user_id,expires_at) VALUES($1,$2,$3,NOW()+INTERVAL '12 hours')",
-    [tokenHash, csrfToken, userId]
+    "INSERT INTO auth_sessions(token_hash,csrf_token,user_id,expires_at) VALUES($1,$2,$3,$4)",
+    [tokenHash, csrfToken, userId, new Date(serverNow().getTime()+SESSION_LIFETIME_SECONDS*1000)]
   );
   return { token, csrfToken };
 }

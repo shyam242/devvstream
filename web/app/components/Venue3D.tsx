@@ -10,7 +10,7 @@ export type VenueSeat = {
   status: string;
   section: string;
   section_id: string;
-  price_poisha: number;
+  price_poisha: number | string;
 };
 
 type Venue3DProps = {
